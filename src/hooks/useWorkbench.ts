@@ -597,14 +597,14 @@ export function useWorkbench() {
       const isConnected = Boolean(cfg.token && cfg.owner && cfg.repo)
       const repoPath = buildRepoFilePath(dateStr, id, processed.name)
 
-      await putCachedFile(id, processed.blob)
+      const detachedBlob = await putCachedFile(id, processed.blob, processed.mimeType)
 
       const newItem: AttachmentItem = {
         id,
         kind: 'file',
         name: processed.name,
         mimeType: processed.mimeType,
-        size: processed.blob.size,
+        size: detachedBlob.size,
         category,
         date: dateStr,
         projectId: opts?.projectId || undefined,
@@ -647,7 +647,7 @@ export function useWorkbench() {
             cfg.repo,
             cfg.branch,
             repoPath,
-            processed.blob,
+            detachedBlob,
             processed.name,
           )
           const syncedItem: AttachmentItem = {
@@ -747,13 +747,13 @@ export function useWorkbench() {
     const cached = await getCachedFile(attachment.id)
     if (cached) return cached
 
+    if (!attachment.gitSha && !attachment.repoPath) {
+      throw new Error('该文件尚未同步到私有仓库，且本地缓存已失效，请重新上传。')
+    }
+
     const cfg = syncConfigRef.current
     if (!cfg.token || !cfg.owner || !cfg.repo) {
       throw new Error('该文件不在当前浏览器缓存中，请先配置私有仓库同步以拉取云端文件。')
-    }
-
-    if (!attachment.gitSha && !attachment.repoPath) {
-      throw new Error('该文件尚未同步到私有仓库，请回到最初上传的设备先完成同步。')
     }
 
     const blob = await downloadRepoAttachmentBlob(
@@ -765,8 +765,7 @@ export function useWorkbench() {
       attachment.gitSha,
       attachment.repoPath,
     )
-    await putCachedFile(attachment.id, blob)
-    return blob
+    return await putCachedFile(attachment.id, blob, attachment.mimeType)
   }, [])
 
   const updateAttachment = useCallback(
