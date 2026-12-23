@@ -1,2 +1,26 @@
-# workbench
-Personal daily workbench for todos, weekly goals, completion analytics, and private Gist sync.
+# 个人工作台 (Workbench)
+
+轻量级个人工作台，部署在 GitHub Pages：`https://love1yday.github.io/workbench/`
+
+本仓库**仅托管静态前端代码，不包含任何个人数据**。所有工作记录默认保存在浏览器本地 `localStorage`，并支持随时绑定自己的 **GitHub 私有（Secret）Gist** 实现跨设备自动同步。
+
+## 核心功能
+
+- **今日工作台**：轻量三态待办（待办 / 进行中 / 已完成）、展开维护备注与子清单、工作日温和顺延提示（周一自动回溯上周五与周末未完成项）、本周目标速览、今日 Markdown 随手记。
+- **每周目标与复盘**：支持「按关联待办自动计算进度」与「手动进度 / 里程碑勾选」两种模式；内置结构化周复盘区，支持一键生成并复制 Markdown 周报。
+- **完成度统计**：严格按周一至周五工作日口径统计周待办完成率与趋势，双指标对比工作日待办完成率与周目标达成率，附近 12 周活跃热力图与项目分布。
+- **周期性重复任务**：支持每天、工作日（周一至周五）、每周指定星期几、每月指定日期（含月末最后一天），支持暂停规则与跳过单日实例。
+- **数据安全与同步**：本地优先存储 + 可选 GitHub 私有 Gist 自动防抖同步（内置双端冲突检测弹窗），支持随时导出 / 导入 JSON 备份。
+
+## 本地开发
+
+```bash
+npm install
+npm run dev
+```
+
+生产构建：
+
+```bash
+npm run build
+```

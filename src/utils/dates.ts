@@ -1,0 +1,168 @@
+import type { RecurringRule } from '../types'
+
+const WEEKDAY_LABELS = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+const WEEKDAY_SHORT = ['', '一', '二', '三', '四', '五', '六', '日']
+
+export function formatDateStr(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+export function parseDateStr(str: string): Date {
+  const [y, m, d] = str.split('-').map(Number)
+  return new Date(y, (m || 1) - 1, d || 1)
+}
+
+export function getTodayStr(): string {
+  return formatDateStr(new Date())
+}
+
+export function addDays(dateStr: string, delta: number): string {
+  const d = parseDateStr(dateStr)
+  d.setDate(d.getDate() + delta)
+  return formatDateStr(d)
+}
+
+/** ISO weekday: 1 = Monday ... 7 = Sunday */
+export function getWeekdayISO(dateStr: string): number {
+  const day = parseDateStr(dateStr).getDay()
+  return day === 0 ? 7 : day
+}
+
+export function isWorkday(dateStr: string): boolean {
+  const wd = getWeekdayISO(dateStr)
+  return wd >= 1 && wd <= 5
+}
+
+export function isWeekend(dateStr: string): boolean {
+  return !isWorkday(dateStr)
+}
+
+export function getWeekdayLabel(dateStr: string): string {
+  return WEEKDAY_LABELS[getWeekdayISO(dateStr)]
+}
+
+export function getWeekdayShort(isoDay: number): string {
+  return WEEKDAY_SHORT[isoDay] || ''
+}
+
+/** Monday YYYY-MM-DD of the week containing dateStr */
+export function getWeekStart(dateStr: string): string {
+  const wd = getWeekdayISO(dateStr)
+  return addDays(dateStr, -(wd - 1))
+}
+
+export function getWeekDates(weekStart: string): string[] {
+  return Array.from({ length: 7 }, (_, i) => addDays(weekStart, i))
+}
+
+export function getWorkdaysOfWeek(weekStart: string): string[] {
+  return Array.from({ length: 5 }, (_, i) => addDays(weekStart, i))
+}
+
+export function getWeekendDatesOfWeek(weekStart: string): string[] {
+  return [addDays(weekStart, 5), addDays(weekStart, 6)]
+}
+
+/**
+ * Dates to check when prompting rollover on `dateStr`.
+ * On Monday, checks Friday + Sat + Sun so weekend ad-hoc and Friday unfinished items are both caught.
+ */
+export function getRolloverSourceDates(dateStr: string): string[] {
+  const wd = getWeekdayISO(dateStr)
+  if (wd === 1) {
+    return [addDays(dateStr, -3), addDays(dateStr, -2), addDays(dateStr, -1)]
+  }
+  return [addDays(dateStr, -1)]
+}
+
+export function formatChineseDate(dateStr: string): string {
+  const d = parseDateStr(dateStr)
+  return `${d.getMonth() + 1}月${d.getDate()}日 · ${getWeekdayLabel(dateStr)}`
+}
+
+export function formatShortMonthDay(dateStr: string): string {
+  const d = parseDateStr(dateStr)
+  return `${d.getMonth() + 1}/${d.getDate()}`
+}
+
+export function formatWeekRange(weekStart: string): string {
+  const start = parseDateStr(weekStart)
+  const end = parseDateStr(addDays(weekStart, 6))
+  const sText = `${start.getMonth() + 1}月${start.getDate()}日`
+  const eText =
+    start.getMonth() === end.getMonth()
+      ? `${end.getDate()}日`
+      : `${end.getMonth() + 1}月${end.getDate()}日`
+  return `${sText} – ${eText}`
+}
+
+export function formatWorkdayRange(weekStart: string): string {
+  const start = parseDateStr(weekStart)
+  const fri = parseDateStr(addDays(weekStart, 4))
+  return `${start.getMonth() + 1}/${start.getDate()} – ${fri.getMonth() + 1}/${fri.getDate()}`
+}
+
+export function getISOWeekNumber(dateStr: string): { year: number; week: number } {
+  const d = parseDateStr(dateStr)
+  const target = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()))
+  const dayNum = target.getUTCDay() || 7
+  target.setUTCDate(target.getUTCDate() + 4 - dayNum)
+  const yearStart = new Date(Date.UTC(target.getUTCFullYear(), 0, 1))
+  const week = Math.ceil(((target.getTime() - yearStart.getTime()) / 86400000 + 1) / 7)
+  return { year: target.getUTCFullYear(), week }
+}
+
+export function getDaysInMonth(year: number, monthIndex0: number): number {
+  return new Date(year, monthIndex0 + 1, 0).getDate()
+}
+
+export function doesRuleMatchDate(rule: RecurringRule, dateStr: string): boolean {
+  if (rule.paused) return false
+  if (rule.skippedDates.includes(dateStr)) return false
+
+  const wd = getWeekdayISO(dateStr)
+  if (rule.frequency === 'daily') return true
+  if (rule.frequency === 'workdays') return wd >= 1 && wd <= 5
+  if (rule.frequency === 'weekly') {
+    return (rule.weekdays || []).includes(wd)
+  }
+  if (rule.frequency === 'monthly') {
+    const d = parseDateStr(dateStr)
+    const lastDay = getDaysInMonth(d.getFullYear(), d.getMonth())
+    const targetDay = !rule.monthDay || rule.monthDay <= 0 ? lastDay : Math.min(rule.monthDay, lastDay)
+    return d.getDate() === targetDay
+  }
+  return false
+}
+
+export function formatRelativeTime(iso?: string): string {
+  if (!iso) return '从未'
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000))
+  if (diffSec < 15) return '刚刚'
+  if (diffSec < 60) return `${diffSec} 秒前`
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return `${diffMin} 分钟前`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `${diffHr} 小时前`
+  const d = new Date(iso)
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+export function describeRuleFrequency(rule: RecurringRule): string {
+  switch (rule.frequency) {
+    case 'daily':
+      return '每天'
+    case 'workdays':
+      return '每个工作日（周一至周五）'
+    case 'weekly': {
+      const days = [...(rule.weekdays || [])].sort((a, b) => a - b)
+      if (days.length === 0) return '每周（未选日期）'
+      return `每周 ${days.map((d) => WEEKDAY_LABELS[d]).join('、')}`
+    }
+    case 'monthly':
+      return !rule.monthDay || rule.monthDay <= 0 ? '每月最后一天' : `每月 ${rule.monthDay} 日`
+  }
+}

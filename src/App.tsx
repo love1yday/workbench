@@ -1,0 +1,349 @@
+import React, { useMemo, useState } from 'react'
+import {
+  AlertTriangle,
+  BarChart3,
+  CheckSquare,
+  Cloud,
+  CloudOff,
+  FolderKanban,
+  Moon,
+  RefreshCw,
+  Repeat,
+  Sun,
+  Target,
+} from 'lucide-react'
+import { AnalyticsView } from './components/AnalyticsView'
+import { ConflictModal } from './components/ConflictModal'
+import { ProjectsView } from './components/ProjectsView'
+import { RecurringView } from './components/RecurringView'
+import { SyncSettingsModal } from './components/SyncSettingsModal'
+import { TodayView } from './components/TodayView'
+import { WeeklyView } from './components/WeeklyView'
+import { useWorkbench } from './hooks/useWorkbench'
+import type { ActiveTab } from './types'
+import { formatRelativeTime, getTodayStr, getWeekStart } from './utils/dates'
+import { loadTheme, saveTheme } from './utils/storage'
+
+const NAV_ITEMS: Array<{
+  id: ActiveTab
+  label: string
+  shortLabel: string
+  icon: React.ComponentType<{ className?: string }>
+}> = [
+  { id: 'today', label: '今日工作台', shortLabel: '今日', icon: CheckSquare },
+  { id: 'weekly', label: '每周目标与复盘', shortLabel: '周目标', icon: Target },
+  { id: 'analytics', label: '完成度统计', shortLabel: '统计', icon: BarChart3 },
+  { id: 'recurring', label: '周期重复任务', shortLabel: '重复', icon: Repeat },
+  { id: 'projects', label: '项目与标签', shortLabel: '项目', icon: FolderKanban },
+]
+
+export function App() {
+  const wb = useWorkbench()
+  const [activeTab, setActiveTab] = useState<ActiveTab>('today')
+  const [selectedDate, setSelectedDate] = useState<string>(() => getTodayStr())
+  const [selectedWeekStart, setSelectedWeekStart] = useState<string>(() =>
+    getWeekStart(getTodayStr()),
+  )
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => loadTheme())
+  const [syncModalOpen, setSyncModalOpen] = useState(false)
+
+  const today = getTodayStr()
+  const todayPendingCount = useMemo(
+    () => wb.data.todos.filter((t) => t.date === today && t.status !== 'done').length,
+    [wb.data.todos, today],
+  )
+
+  const handleToggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    setTheme(next)
+    saveTheme(next)
+  }
+
+  const syncBadge = useMemo(() => {
+    switch (wb.syncState) {
+      case 'syncing':
+        return {
+          text: '同步中…',
+          dot: 'bg-blue-500',
+          icon: RefreshCw,
+          spin: true,
+        }
+      case 'synced':
+        return {
+          text: `已同步 · ${formatRelativeTime(wb.syncConfig.lastSyncedAt)}`,
+          dot: 'bg-emerald-500',
+          icon: Cloud,
+          spin: false,
+        }
+      case 'conflict':
+        return {
+          text: '检测到冲突',
+          dot: 'bg-amber-500',
+          icon: AlertTriangle,
+          spin: false,
+        }
+      case 'error':
+        return {
+          text: '同步异常',
+          dot: 'bg-rose-500',
+          icon: CloudOff,
+          spin: false,
+        }
+      case 'idle':
+        return {
+          text: 'Gist 已连接',
+          dot: 'bg-emerald-500',
+          icon: Cloud,
+          spin: false,
+        }
+      default:
+        return {
+          text: '仅本地 · 配置同步',
+          dot: 'bg-zinc-400',
+          icon: Cloud,
+          spin: false,
+        }
+    }
+  }, [wb.syncState, wb.syncConfig.lastSyncedAt])
+
+  const SyncIcon = syncBadge.icon
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[var(--bg-page)] text-[var(--text-primary)] md:flex-row">
+      {/* Desktop Left Sidebar */}
+      <aside className="hidden w-60 shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] md:sticky md:top-0 md:flex md:h-screen">
+        <div className="flex h-14 items-center gap-2.5 border-b border-[var(--border-hairline)] px-5">
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
+            <CheckSquare className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+              个人工作台
+            </div>
+          </div>
+        </div>
+
+        <nav className="flex-1 space-y-1 p-3" aria-label="主导航">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon
+            const active = activeTab === item.id
+            return (
+              <button
+                key={item.id}
+                id={`nav-${item.id}`}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13px] transition-colors ${
+                  active
+                    ? 'bg-[var(--bg-subtle)] font-semibold text-[var(--text-primary)]'
+                    : 'font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Icon
+                    className={`h-4 w-4 ${
+                      active ? 'text-blue-600 dark:text-blue-400' : 'text-[var(--text-muted)]'
+                    }`}
+                  />
+                  {item.label}
+                </span>
+                {item.id === 'today' && todayPendingCount > 0 && (
+                  <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] ring-1 ring-[var(--border-hairline)] tabular-nums">
+                    {todayPendingCount}
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </nav>
+
+        {/* Bottom Utility Dock */}
+        <div className="space-y-2 border-t border-[var(--border-hairline)] p-3">
+          <button
+            id="btn-open-sync-settings"
+            type="button"
+            onClick={() => setSyncModalOpen(true)}
+            className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <SyncIcon
+                className={`h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)] ${
+                  syncBadge.spin ? 'animate-spin' : ''
+                }`}
+              />
+              <span className="truncate font-medium text-[var(--text-primary)]">
+                {syncBadge.text}
+              </span>
+            </span>
+            <span className={`h-2 w-2 shrink-0 rounded-full ${syncBadge.dot}`} />
+          </button>
+
+          <button
+            id="btn-toggle-theme"
+            type="button"
+            onClick={handleToggleTheme}
+            className="flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <span className="flex items-center gap-2">
+              {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              {theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile Top Header */}
+      <div className="sticky top-0 z-30 flex h-13 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-4 backdrop-blur md:hidden">
+        <div className="flex items-center gap-2">
+          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
+            <CheckSquare className="h-3.5 w-3.5" />
+          </div>
+          <span className="text-sm font-semibold">个人工作台</span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSyncModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]"
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${syncBadge.dot}`} />
+            同步
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleTheme}
+            aria-label="切换浅色/深色主题"
+            className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--text-secondary)]"
+          >
+            {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content Area */}
+      <main className="flex-1 overflow-y-auto px-4 pt-6 pb-24 sm:px-8 md:py-8">
+        <div className="mx-auto max-w-6xl">
+          {activeTab === 'today' && (
+            <TodayView
+              data={wb.data}
+              isEmpty={wb.isEmpty}
+              selectedDate={selectedDate}
+              onSelectDate={setSelectedDate}
+              onNavigateWeekly={() => {
+                setSelectedWeekStart(getWeekStart(selectedDate))
+                setActiveTab('weekly')
+              }}
+              onAddTodo={wb.addTodo}
+              onUpdateTodo={wb.updateTodo}
+              onToggleDone={wb.toggleTodoDone}
+              onToggleInProgress={wb.toggleTodoInProgress}
+              onDeleteTodo={wb.deleteTodo}
+              onAddSubtask={wb.addSubtask}
+              onToggleSubtask={wb.toggleSubtask}
+              onDeleteSubtask={wb.deleteSubtask}
+              onRollover={wb.rolloverTodos}
+              onDismissRollover={wb.dismissRolloverForDate}
+              onSaveDailyNote={wb.saveDailyNote}
+              onLoadSample={wb.loadSampleDataset}
+              onMaterializeRecurring={wb.materializeRecurringForDate}
+            />
+          )}
+
+          {activeTab === 'weekly' && (
+            <WeeklyView
+              data={wb.data}
+              weekStart={selectedWeekStart}
+              onSelectWeekStart={setSelectedWeekStart}
+              onAddGoal={wb.addWeeklyGoal}
+              onUpdateGoal={wb.updateWeeklyGoal}
+              onDeleteGoal={wb.deleteWeeklyGoal}
+              onAddMilestone={wb.addMilestone}
+              onToggleMilestone={wb.toggleMilestone}
+              onDeleteMilestone={wb.deleteMilestone}
+              onAddLinkedTodo={wb.addTodo}
+              onToggleTodoDone={wb.toggleTodoDone}
+              onSaveRetro={wb.saveWeeklyRetro}
+            />
+          )}
+
+          {activeTab === 'analytics' && (
+            <AnalyticsView
+              data={wb.data}
+              onJumpToDate={(dateStr) => {
+                setSelectedDate(dateStr)
+                setActiveTab('today')
+              }}
+            />
+          )}
+
+          {activeTab === 'recurring' && (
+            <RecurringView
+              data={wb.data}
+              onAddRule={wb.addRecurringRule}
+              onTogglePause={wb.toggleRecurringPause}
+              onSkipDate={wb.skipRecurringOnDate}
+              onDeleteRule={wb.deleteRecurringRule}
+            />
+          )}
+
+          {activeTab === 'projects' && (
+            <ProjectsView
+              data={wb.data}
+              onAddProject={wb.addProject}
+              onUpdateProject={wb.updateProject}
+              onDeleteProject={wb.deleteProject}
+            />
+          )}
+        </div>
+      </main>
+
+      {/* Mobile Bottom Tab Bar */}
+      <nav
+        aria-label="移动端导航"
+        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur md:hidden"
+      >
+        {NAV_ITEMS.map((item) => {
+          const Icon = item.icon
+          const active = activeTab === item.id
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] ${
+                active ? 'font-semibold text-blue-600 dark:text-blue-400' : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{item.shortLabel}</span>
+            </button>
+          )
+        })}
+      </nav>
+
+      {/* Sync Settings & Backup Modal */}
+      <SyncSettingsModal
+        open={syncModalOpen}
+        onClose={() => setSyncModalOpen(false)}
+        data={wb.data}
+        syncConfig={wb.syncConfig}
+        syncState={wb.syncState}
+        syncError={wb.syncError}
+        onConnect={wb.connectGist}
+        onDisconnect={wb.disconnectGist}
+        onToggleAutoSync={wb.toggleAutoSync}
+        onPull={() => wb.pullFromCloud(false)}
+        onPush={() => wb.pushToCloud(false)}
+        onImportJson={wb.importJsonData}
+        onLoadSample={wb.loadSampleDataset}
+        onClearAll={wb.clearAllData}
+      />
+
+      {/* Conflict Resolution Modal */}
+      <ConflictModal conflict={wb.conflict} onResolve={wb.resolveConflict} />
+    </div>
+  )
+}
+
+export default App

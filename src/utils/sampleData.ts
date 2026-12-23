@@ -1,0 +1,307 @@
+import type { ProjectTag, RecurringRule, TodoItem, WeeklyGoal, WorkbenchData } from '../types'
+import { addDays, getRolloverSourceDates, getTodayStr, getWeekStart, isWorkday } from './dates'
+
+/**
+ * Generates realistic Chinese sample data anchored to today so users can
+ * immediately inspect trends, heatmaps, rollover prompts, and weekly reports.
+ */
+export function createSampleData(): WorkbenchData {
+  const today = getTodayStr()
+  const thisWeek = getWeekStart(today)
+  const lastWeek = addDays(thisWeek, -7)
+  const twoWeeksAgo = addDays(thisWeek, -14)
+  const nowIso = new Date().toISOString()
+
+  const projects: ProjectTag[] = [
+    { id: 'proj_core', name: '核心研发', color: 'blue' },
+    { id: 'proj_plan', name: '规划与方案', color: 'emerald' },
+    { id: 'proj_team', name: '团队协作', color: 'amber' },
+    { id: 'proj_doc', name: '技术沉淀', color: 'teal' },
+  ]
+
+  const weeklyGoals: WeeklyGoal[] = [
+    {
+      id: 'goal_w0_1',
+      weekStart: thisWeek,
+      title: '完成检索模块性能优化并上线灰度验证',
+      description: '将 P95 响应延迟压降 30% 以上，并补充完整基准测试报告。',
+      priority: 'high',
+      projectId: 'proj_core',
+      progressMode: 'auto',
+      manualProgress: 0,
+      milestones: [],
+      createdAt: nowIso,
+    },
+    {
+      id: 'goal_w0_2',
+      weekStart: thisWeek,
+      title: '输出下月版本技术方案并完成评审',
+      description: '覆盖核心接口契约、存储迁移方案与风险回滚预案。',
+      priority: 'high',
+      projectId: 'proj_plan',
+      progressMode: 'manual',
+      manualProgress: 67,
+      milestones: [
+        { id: 'ms_1', title: '梳理核心痛点与需求边界', done: true },
+        { id: 'ms_2', title: '完成架构设计与数据流初稿', done: true },
+        { id: 'ms_3', title: '组织团队评审并同步排期', done: false },
+      ],
+      createdAt: nowIso,
+    },
+    {
+      id: 'goal_w0_3',
+      weekStart: thisWeek,
+      title: '清理历史遗留单测并补齐关键链路监控',
+      description: '确保核心构建零 flaky 用例，关键告警接入通知。',
+      priority: 'medium',
+      projectId: 'proj_doc',
+      progressMode: 'manual',
+      manualProgress: 50,
+      milestones: [],
+      createdAt: nowIso,
+    },
+    {
+      id: 'goal_w1_1',
+      weekStart: lastWeek,
+      title: '重构数据清洗管道并缩短批处理耗时',
+      description: '批处理窗口从 42 分钟缩减至 15 分钟以内。',
+      priority: 'high',
+      projectId: 'proj_core',
+      progressMode: 'manual',
+      manualProgress: 100,
+      milestones: [
+        { id: 'ms_l1', title: '切换并行分片策略', done: true },
+        { id: 'ms_l2', title: '全量回归校验一致性', done: true },
+      ],
+      createdAt: nowIso,
+    },
+    {
+      id: 'goal_w1_2',
+      weekStart: lastWeek,
+      title: '整理季度复盘材料与核心指标看板',
+      description: '汇总交付节奏与线上稳定性指标。',
+      priority: 'medium',
+      projectId: 'proj_team',
+      progressMode: 'manual',
+      manualProgress: 80,
+      milestones: [],
+      createdAt: nowIso,
+    },
+  ]
+
+  const rolloverDates = getRolloverSourceDates(today)
+  const prevWorkday = rolloverDates[0]
+
+  const todos: TodoItem[] = [
+    // Today
+    {
+      id: 'todo_today_1',
+      date: today,
+      title: '定位索引缓存命中率波动原因并提交优化 PR',
+      status: 'in_progress',
+      priority: 'high',
+      projectId: 'proj_core',
+      weeklyGoalId: 'goal_w0_1',
+      notes: '重点对比冷启动前后 LRU 淘汰比例，确认批量预热逻辑是否生效。',
+      subtasks: [
+        { id: 'sub_1', title: '拉取昨日线上慢查询 Top 20 日志', done: true },
+        { id: 'sub_2', title: '本地压测验证新缓存淘汰阈值', done: true },
+        { id: 'sub_3', title: '补充单测并发起代码评审', done: false },
+      ],
+      order: 0,
+      createdAt: nowIso,
+    },
+    {
+      id: 'todo_today_2',
+      date: today,
+      title: '完善下月方案文档的回滚与降级章节',
+      status: 'todo',
+      priority: 'high',
+      projectId: 'proj_plan',
+      weeklyGoalId: 'goal_w0_2',
+      notes: '重点补齐灰度开关设计与异常熔断阈值。',
+      subtasks: [],
+      order: 1,
+      createdAt: nowIso,
+    },
+    {
+      id: 'todo_today_3',
+      date: today,
+      title: 'Review 同事提交的配置校验 PR #142',
+      status: 'done',
+      priority: 'medium',
+      projectId: 'proj_team',
+      notes: '已提出 2 条边界空值处理建议，其余逻辑清晰。',
+      subtasks: [],
+      order: 2,
+      createdAt: nowIso,
+      completedAt: nowIso,
+    },
+    {
+      id: 'todo_today_4',
+      date: today,
+      title: '整理本周关键接口指标并更新仪表板阈值',
+      status: 'todo',
+      priority: 'low',
+      projectId: 'proj_doc',
+      weeklyGoalId: 'goal_w0_3',
+      notes: '',
+      subtasks: [],
+      order: 3,
+      createdAt: nowIso,
+    },
+    // Previous workday (includes 1 unfinished item to demonstrate gentle rollover!)
+    {
+      id: 'todo_prev_1',
+      date: prevWorkday,
+      title: '完成查询链路火焰图采样与瓶颈归因',
+      status: 'done',
+      priority: 'high',
+      projectId: 'proj_core',
+      weeklyGoalId: 'goal_w0_1',
+      notes: '确认 41% 耗时集中在重复反序列化。',
+      subtasks: [],
+      order: 0,
+      createdAt: nowIso,
+      completedAt: nowIso,
+    },
+    {
+      id: 'todo_prev_2',
+      date: prevWorkday,
+      title: '同步设计评审结论并确认联调时间表',
+      status: 'done',
+      priority: 'medium',
+      projectId: 'proj_team',
+      notes: '',
+      subtasks: [],
+      order: 1,
+      createdAt: nowIso,
+      completedAt: nowIso,
+    },
+    {
+      id: 'todo_prev_3',
+      date: prevWorkday,
+      title: '补齐批量导入接口的异常重试单测',
+      status: 'todo',
+      priority: 'medium',
+      projectId: 'proj_doc',
+      weeklyGoalId: 'goal_w0_3',
+      notes: '昨日会议拉长未及收尾，可一键顺延至今日。',
+      subtasks: [],
+      order: 2,
+      createdAt: nowIso,
+    },
+  ]
+
+  // Fill realistic recent workday history across the past 3 weeks for trend chart & heatmap
+  const historyTemplates: Array<{ title: string; projectId: string; priority: TodoItem['priority'] }> = [
+    { title: '推进核心服务内存占用排查', projectId: 'proj_core', priority: 'high' },
+    { title: '输出接口契约变更说明文档', projectId: 'proj_plan', priority: 'medium' },
+    { title: '参与研发例会并对齐本周优先级', projectId: 'proj_team', priority: 'medium' },
+    { title: '修复集成测试偶发超时问题', projectId: 'proj_core', priority: 'high' },
+    { title: '归档线上发布检查清单', projectId: 'proj_doc', priority: 'low' },
+  ]
+
+  let cursor = twoWeeksAgo
+  let idx = 0
+  while (cursor < prevWorkday) {
+    if (isWorkday(cursor) && cursor !== today) {
+      const count = 3 + (idx % 3) // 3..5 tasks
+      const doneCount = Math.max(2, count - (idx % 3 === 0 ? 1 : 0))
+      for (let k = 0; k < count; k++) {
+        const tpl = historyTemplates[(idx + k) % historyTemplates.length]
+        const isDone = k < doneCount
+        const inThisWeek = cursor >= thisWeek
+        todos.push({
+          id: `todo_hist_${cursor}_${k}`,
+          date: cursor,
+          title: tpl.title,
+          status: isDone ? 'done' : 'todo',
+          priority: tpl.priority,
+          projectId: tpl.projectId,
+          weeklyGoalId: inThisWeek && k === 0 ? 'goal_w0_1' : undefined,
+          notes: '',
+          subtasks: [],
+          order: k,
+          createdAt: nowIso,
+          completedAt: isDone ? nowIso : undefined,
+        })
+      }
+      idx++
+    }
+    cursor = addDays(cursor, 1)
+  }
+
+  const recurringRules: RecurringRule[] = [
+    {
+      id: 'rec_standup',
+      title: '确认当日核心 3 件事并同步晨会进展',
+      priority: 'medium',
+      projectId: 'proj_team',
+      notes: '控制核心待办不超过 5 条，优先推进高优目标项。',
+      frequency: 'workdays',
+      paused: false,
+      skippedDates: [],
+      materializedDates: [today],
+      createdAt: nowIso,
+    },
+    {
+      id: 'rec_weekly_report',
+      title: '整理本周复盘并发送周报',
+      priority: 'high',
+      projectId: 'proj_team',
+      notes: '可直接在「每周目标与复盘」页一键生成 Markdown 周报。',
+      frequency: 'weekly',
+      weekdays: [5],
+      paused: false,
+      skippedDates: [],
+      materializedDates: [],
+      createdAt: nowIso,
+    },
+    {
+      id: 'rec_monthly_audit',
+      title: '月初核查依赖更新与关键监控告警规则',
+      priority: 'low',
+      projectId: 'proj_doc',
+      notes: '',
+      frequency: 'monthly',
+      monthDay: 1,
+      paused: false,
+      skippedDates: [],
+      materializedDates: [],
+      createdAt: nowIso,
+    },
+  ]
+
+  return {
+    schemaVersion: 1,
+    updatedAt: nowIso,
+    projects,
+    todos,
+    weeklyGoals,
+    dailyNotes: {
+      [today]: {
+        date: today,
+        content: [
+          '### 今日要点',
+          '- 缓存预热在冷启动阶段命中率从 `62%` 提升到 `89%`，下一步验证高峰期内存水位。',
+          '- 下午 15:00 和团队确认下月方案的接口字段兼容性。',
+          '',
+          '> 提醒：把耗时超过 2 小时的任务拆成可勾选子清单，晚上复盘会更清晰。',
+        ].join('\n'),
+        updatedAt: nowIso,
+      },
+    },
+    weeklyRetros: {
+      [thisWeek]: {
+        weekStart: thisWeek,
+        highlights: '- 检索链路核心瓶颈已定位，验证原型延迟下降约 34%\n- 下月版本技术方案初稿提前完成',
+        blockers: '- 周中临时插入两场跨组排期沟通，压缩了补单测的连续编码时间',
+        nextWeekFocus: '- 完成灰度放量与稳定性观察\n- 启动下月核心模块开发',
+        updatedAt: nowIso,
+      },
+    },
+    recurringRules,
+    dismissedRolloverDates: [],
+  }
+}
