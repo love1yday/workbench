@@ -1,5 +1,5 @@
 import React from 'react'
-import { AlertTriangle, Cloud, Download, Laptop } from 'lucide-react'
+import { AlertTriangle, Download, Laptop, Lock } from 'lucide-react'
 import type { SyncConflict } from '../types'
 import { downloadJsonBackup } from '../utils/storage'
 
@@ -31,10 +31,10 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({ conflict, onResolv
           </div>
           <div>
             <h2 className="text-base font-semibold text-[var(--text-primary)]">
-              检测到本地与云端数据冲突
+              检测到本地与私有仓库数据冲突
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-              你刚才在另一台设备修改过私有 Gist，同时当前浏览器也有未同步的改动。为避免误覆盖，请选择要保留的版本（建议先下载一份本地备份）。
+              另一台设备刚刚更新了私有仓库中的 <code>data/workbench-data.json</code>，同时当前浏览器也有未同步改动。为避免误覆盖，请选择要保留的版本。
             </p>
           </div>
         </div>
@@ -49,20 +49,20 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({ conflict, onResolv
               <div>更新：{formatIsoFull(localData.updatedAt)}</div>
               <div>待办：{localData.todos.length} 条</div>
               <div>周目标：{localData.weeklyGoals.length} 个</div>
-              <div>随手记：{Object.keys(localData.dailyNotes).length} 篇</div>
+              <div>资料附件：{localData.attachments.length} 项</div>
             </div>
           </div>
 
           <div className="surface-subtle rounded-xl p-3.5 text-xs">
             <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-              <Cloud className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-              云端 Gist 版本
+              <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              云端私有仓库版本
             </div>
             <div className="mt-2 space-y-1 text-[var(--text-secondary)] tabular-nums">
               <div>更新：{formatIsoFull(remoteData.updatedAt)}</div>
               <div>待办：{remoteData.todos.length} 条</div>
               <div>周目标：{remoteData.weeklyGoals.length} 个</div>
-              <div>随手记：{Object.keys(remoteData.dailyNotes).length} 篇</div>
+              <div>资料附件：{remoteData.attachments.length} 项</div>
             </div>
           </div>
         </div>

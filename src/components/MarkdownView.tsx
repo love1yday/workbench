@@ -1,14 +1,111 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
+import { Paperclip } from 'lucide-react'
+import type { AttachmentItem } from '../types'
 
 interface MarkdownViewProps {
   content: string
   emptyText?: string
   className?: string
+  attachments?: AttachmentItem[]
+  resolveBlob?: (attachment: AttachmentItem) => Promise<Blob>
+  onPreviewAttachment?: (attachment: AttachmentItem) => void
 }
 
-function renderInline(text: string): React.ReactNode[] {
+interface PrivateImageProps {
+  attachment?: AttachmentItem
+  alt: string
+  resolveBlob?: (attachment: AttachmentItem) => Promise<Blob>
+  onPreviewAttachment?: (attachment: AttachmentItem) => void
+}
+
+const PrivateMarkdownImage: React.FC<PrivateImageProps> = ({
+  attachment,
+  alt,
+  resolveBlob,
+  onPreviewAttachment,
+}) => {
+  const [result, setResult] = useState<{ id: string; src: string | null; failed: boolean }>({
+    id: '',
+    src: null,
+    failed: false,
+  })
+
+  useEffect(() => {
+    if (!attachment || !resolveBlob) return
+    let cancelled = false
+    let url: string | null = null
+    const targetId = attachment.id
+
+    void resolveBlob(attachment)
+      .then((blob) => {
+        if (cancelled) return
+        url = URL.createObjectURL(blob)
+        setResult({ id: targetId, src: url, failed: false })
+      })
+      .catch(() => {
+        if (!cancelled) setResult({ id: targetId, src: null, failed: true })
+      })
+
+    return () => {
+      cancelled = true
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [attachment, resolveBlob])
+
+  const src = attachment && result.id === attachment.id ? result.src : null
+  const failed = Boolean(attachment && result.id === attachment.id && result.failed)
+
+  if (!attachment) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-muted)]">
+        [图片已删除：{alt || '附件'}]
+      </span>
+    )
+  }
+
+  if (failed) {
+    return (
+      <button
+        type="button"
+        onClick={() => onPreviewAttachment?.(attachment)}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+      >
+        <Paperclip className="h-3.5 w-3.5" />
+        无法加载私密图片：{attachment.name}（点击重试）
+      </button>
+    )
+  }
+
+  if (!src) {
+    return (
+      <span className="inline-block rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-muted)]">
+        加载图片 {attachment.name}…
+      </span>
+    )
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onPreviewAttachment?.(attachment)}
+      className="my-1.5 block overflow-hidden rounded-lg border border-[var(--border-hairline)] transition-opacity hover:opacity-95"
+      title={`点击放大预览：${attachment.name}`}
+    >
+      <img src={src} alt={alt || attachment.name} className="max-h-64 max-w-full object-contain" />
+    </button>
+  )
+}
+
+interface InlineContext {
+  attachmentMap: Map<string, AttachmentItem>
+  resolveBlob?: (attachment: AttachmentItem) => Promise<Blob>
+  onPreviewAttachment?: (attachment: AttachmentItem) => void
+}
+
+function renderInline(text: string, ctx: InlineContext): React.ReactNode[] {
   const nodes: React.ReactNode[] = []
-  const pattern = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\((https?:\/\/[^)\s]+)\))/g
+  const pattern =
+    /(!\[[^\]]*\]\(wb-file:\/\/[^)\s]+\)|\[[^\]]+\]\(wb-file:\/\/[^)\s]+\)|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\((https?:\/\/[^)\s]+)\))/g
   let lastIndex = 0
   let match: RegExpExecArray | null
   let key = 0
@@ -18,7 +115,40 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(text.slice(lastIndex, match.index))
     }
     const token = match[0]
-    if (token.startsWith('**') && token.endsWith('**')) {
+
+    if (token.startsWith('![') && token.includes('](wb-file://')) {
+      const m = token.match(/^!\[([^\]]*)\]\(wb-file:\/\/([^)\s]+)\)$/)
+      if (m) {
+        const [, alt, attId] = m
+        nodes.push(
+          <PrivateMarkdownImage
+            key={key++}
+            attachment={ctx.attachmentMap.get(attId)}
+            alt={alt}
+            resolveBlob={ctx.resolveBlob}
+            onPreviewAttachment={ctx.onPreviewAttachment}
+          />,
+        )
+      }
+    } else if (token.startsWith('[') && token.includes('](wb-file://')) {
+      const m = token.match(/^\[([^\]]+)\]\(wb-file:\/\/([^)\s]+)\)$/)
+      if (m) {
+        const [, label, attId] = m
+        const att = ctx.attachmentMap.get(attId)
+        nodes.push(
+          <button
+            key={key++}
+            type="button"
+            disabled={!att}
+            onClick={() => att && ctx.onPreviewAttachment?.(att)}
+            className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 align-baseline text-xs font-medium text-blue-700 transition-colors hover:bg-blue-500/20 disabled:opacity-50 dark:text-blue-300"
+          >
+            <Paperclip className="h-3 w-3 shrink-0" />
+            <span>{att ? att.name : label}</span>
+          </button>,
+        )
+      }
+    } else if (token.startsWith('**') && token.endsWith('**')) {
       nodes.push(
         <strong key={key++} className="font-semibold text-[var(--text-primary)]">
           {token.slice(2, -2)}
@@ -65,16 +195,25 @@ function renderInline(text: string): React.ReactNode[] {
 }
 
 /**
- * Lightweight, XSS-safe Markdown renderer producing pure React elements.
+ * Lightweight, XSS-safe Markdown renderer with support for private wb-file:// inline images & attachments.
  */
 export const MarkdownView: React.FC<MarkdownViewProps> = ({
   content,
   emptyText = '暂无记录',
   className = '',
+  attachments = [],
+  resolveBlob,
+  onPreviewAttachment,
 }) => {
   const trimmed = content.trim()
   if (!trimmed) {
     return <p className={`text-sm text-[var(--text-muted)] ${className}`}>{emptyText}</p>
+  }
+
+  const ctx: InlineContext = {
+    attachmentMap: new Map(attachments.map((a) => [a.id, a])),
+    resolveBlob,
+    onPreviewAttachment,
   }
 
   const lines = trimmed.split(/\r?\n/)
@@ -90,7 +229,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       continue
     }
 
-    // Fenced code block
     if (line.trim().startsWith('```')) {
       const codeLines: string[] = []
       i++
@@ -110,7 +248,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       continue
     }
 
-    // Headings
     const headingMatch = line.match(/^(#{1,3})\s+(.*)$/)
     if (headingMatch) {
       const level = headingMatch[1].length
@@ -118,19 +255,19 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       if (level === 1) {
         elements.push(
           <h3 key={key++} className="pt-1 text-base font-semibold text-[var(--text-primary)]">
-            {renderInline(text)}
+            {renderInline(text, ctx)}
           </h3>,
         )
       } else if (level === 2) {
         elements.push(
           <h4 key={key++} className="pt-1 text-sm font-semibold text-[var(--text-primary)]">
-            {renderInline(text)}
+            {renderInline(text, ctx)}
           </h4>,
         )
       } else {
         elements.push(
           <h5 key={key++} className="pt-0.5 text-[13px] font-semibold text-[var(--text-secondary)]">
-            {renderInline(text)}
+            {renderInline(text, ctx)}
           </h5>,
         )
       }
@@ -138,7 +275,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       continue
     }
 
-    // Blockquote
     if (line.trim().startsWith('>')) {
       const quoteLines: string[] = []
       while (i < lines.length && lines[i].trim().startsWith('>')) {
@@ -151,14 +287,13 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
           className="border-l-2 border-[var(--border-strong)] pl-3 text-[13px] leading-relaxed text-[var(--text-secondary)]"
         >
           {quoteLines.map((ql, idx) => (
-            <p key={idx}>{renderInline(ql)}</p>
+            <p key={idx}>{renderInline(ql, ctx)}</p>
           ))}
         </blockquote>,
       )
       continue
     }
 
-    // Unordered or checklist list
     if (/^\s*[-*]\s+/.test(line)) {
       const items: Array<{ text: string; checked?: boolean }> = []
       while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
@@ -189,7 +324,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
                 <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
               )}
               <span className={item.checked ? 'line-through opacity-65' : ''}>
-                {renderInline(item.text)}
+                {renderInline(item.text, ctx)}
               </span>
             </li>
           ))}
@@ -198,7 +333,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       continue
     }
 
-    // Ordered list
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = []
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
@@ -211,14 +345,13 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
           className="list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed text-[var(--text-secondary)]"
         >
           {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item)}</li>
+            <li key={idx}>{renderInline(item, ctx)}</li>
           ))}
         </ol>,
       )
       continue
     }
 
-    // Paragraph
     const paraLines: string[] = [line]
     i++
     while (
@@ -230,9 +363,9 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       i++
     }
     elements.push(
-      <p key={key++} className="text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
-        {renderInline(paraLines.join(' '))}
-      </p>,
+      <div key={key++} className="text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+        {renderInline(paraLines.join(' '), ctx)}
+      </div>,
     )
   }
 

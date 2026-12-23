@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
+  AttachmentItem,
   GoalProgressMode,
   Priority,
   ProjectColorKey,
@@ -12,17 +13,32 @@ import type {
   WeeklyGoal,
   WorkbenchData,
 } from '../types'
-import { doesRuleMatchDate } from '../utils/dates'
+import { doesRuleMatchDate, getTodayStr } from '../utils/dates'
 import {
-  createPrivateWorkbenchGist,
-  fetchGistWorkbenchData,
-  findExistingWorkbenchGist,
-  pushGistWorkbenchData,
-  validateGitHubToken,
-} from '../utils/gistSync'
-import { createSampleData } from '../utils/sampleData'
+  clearAllCachedFiles,
+  deleteCachedFile,
+  getCachedFile,
+  putCachedFile,
+} from '../utils/fileCache'
+import {
+  buildRepoFilePath,
+  classifyFile,
+  MAX_FILE_SIZE_BYTES,
+  maybeCompressImage,
+} from '../utils/fileHelpers'
+import {
+  deleteRepoAttachmentFile,
+  downloadRepoAttachmentBlob,
+  fetchRepoWorkbenchData,
+  pushRepoWorkbenchData,
+  RepoConflictError,
+  uploadRepoAttachmentFile,
+  verifyPrivateRepoAccess,
+} from '../utils/repoSync'
+import { createSampleData, seedSampleAttachmentBlobs } from '../utils/sampleData'
 import {
   clearSyncConfig,
+  createDefaultSyncConfig,
   createEmptyData,
   isDataEffectivelyEmpty,
   loadLocalData,
@@ -41,7 +57,7 @@ export function useWorkbench() {
   const [syncConfig, setSyncConfig] = useState<SyncConfig>(() => loadSyncConfig())
   const [syncState, setSyncState] = useState<SyncState>(() => {
     const cfg = loadSyncConfig()
-    return cfg.token && cfg.gistId ? 'idle' : 'unconfigured'
+    return cfg.token && cfg.owner && cfg.repo ? 'idle' : 'unconfigured'
   })
   const [syncError, setSyncError] = useState<string | null>(null)
   const [conflict, setConflict] = useState<SyncConflict | null>(null)
@@ -53,16 +69,14 @@ export function useWorkbench() {
   const lastFocusCheckRef = useRef(0)
   const debounceTimerRef = useRef<number | null>(null)
 
-  // Keep refs updated and persist locally whenever data changes
   useEffect(() => {
     dataRef.current = data
     saveLocalData(data)
   }, [data])
 
-  // Keep ref updated and persist sync config whenever it changes
   useEffect(() => {
     syncConfigRef.current = syncConfig
-    if (syncConfig.token || syncConfig.gistId) {
+    if (syncConfig.token) {
       saveSyncConfig(syncConfig)
     }
   }, [syncConfig])
@@ -78,136 +92,263 @@ export function useWorkbench() {
     })
   }, [])
 
-  /** Push local data to Gist with conflict check */
-  const pushToCloud = useCallback(async (forceOverwrite = false) => {
-    const cfg = syncConfigRef.current
-    if (!cfg.token || !cfg.gistId) return
-    if (isSyncingRef.current) return
+  /** Upload any locally staged ('local_only' or 'error') binary files from IndexedDB to Private Repo */
+  const uploadPendingLocalFiles = useCallback(
+    async (cfg: SyncConfig, sourceData: WorkbenchData): Promise<WorkbenchData> => {
+      const pending = sourceData.attachments.filter(
+        (a) => a.kind === 'file' && (a.syncStatus === 'local_only' || a.syncStatus === 'error'),
+      )
+      if (pending.length === 0) return sourceData
 
-    isSyncingRef.current = true
-    setSyncState('syncing')
-    setSyncError(null)
+      let updatedAttachments = [...sourceData.attachments]
+      let changed = false
 
-    try {
-      const local = dataRef.current
-      if (!forceOverwrite && cfg.lastRemoteUpdatedAt) {
-        const remote = await fetchGistWorkbenchData(cfg.token, cfg.gistId)
-        const remoteChanged = remote.remoteUpdatedAt !== cfg.lastRemoteUpdatedAt
-        const differentPayload = remote.data.updatedAt !== local.updatedAt
-        if (remoteChanged && differentPayload) {
+      for (const item of pending) {
+        const blob = await getCachedFile(item.id)
+        if (!blob) continue
+        const targetPath = item.repoPath || buildRepoFilePath(item.date, item.id, item.name)
+        try {
+          const uploaded = await uploadRepoAttachmentFile(
+            cfg.token,
+            cfg.owner,
+            cfg.repo,
+            cfg.branch,
+            targetPath,
+            blob,
+            item.name,
+          )
+          updatedAttachments = updatedAttachments.map((a) =>
+            a.id === item.id
+              ? {
+                  ...a,
+                  repoPath: uploaded.repoPath,
+                  gitSha: uploaded.gitSha,
+                  syncStatus: 'synced',
+                  syncError: undefined,
+                }
+              : a,
+          )
+          changed = true
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '文件上传失败'
+          updatedAttachments = updatedAttachments.map((a) =>
+            a.id === item.id ? { ...a, syncStatus: 'error', syncError: msg } : a,
+          )
+          changed = true
+        }
+      }
+
+      if (!changed) return sourceData
+      const nextData: WorkbenchData = {
+        ...sourceData,
+        attachments: updatedAttachments,
+        updatedAt: new Date().toISOString(),
+      }
+      setData(nextData)
+      dataRef.current = nextData
+      return nextData
+    },
+    [],
+  )
+
+  /** Push local data (and any pending IndexedDB files) to Private Repo with SHA conflict guard */
+  const pushToCloud = useCallback(
+    async (forceOverwrite = false) => {
+      const cfg = syncConfigRef.current
+      if (!cfg.token || !cfg.owner || !cfg.repo) return
+      if (isSyncingRef.current) return
+
+      isSyncingRef.current = true
+      setSyncState('syncing')
+      setSyncError(null)
+
+      try {
+        let local = await uploadPendingLocalFiles(cfg, dataRef.current)
+        let targetSha = cfg.lastRemoteDataSha
+
+        const remoteRes = await fetchRepoWorkbenchData(cfg.token, cfg.owner, cfg.repo, cfg.branch)
+        if (remoteRes.exists) {
+          const remoteChanged = Boolean(cfg.lastRemoteDataSha) && remoteRes.sha !== cfg.lastRemoteDataSha
+          const differentPayload = remoteRes.data.updatedAt !== local.updatedAt
+          if (!forceOverwrite && remoteChanged && differentPayload) {
+            setConflict({
+              localData: local,
+              remoteData: remoteRes.data,
+              remoteDataSha: remoteRes.sha,
+            })
+            setSyncState('conflict')
+            return
+          }
+          targetSha = remoteRes.sha
+        } else {
+          targetSha = undefined
+        }
+
+        if (local.updatedAt === new Date(0).toISOString()) {
+          local = { ...local, updatedAt: new Date().toISOString() }
+          setData(local)
+        }
+
+        const pushed = await pushRepoWorkbenchData(
+          cfg.token,
+          cfg.owner,
+          cfg.repo,
+          cfg.branch,
+          local,
+          targetSha,
+        )
+        const nowIso = new Date().toISOString()
+        setSyncConfig((prev) => ({
+          ...prev,
+          lastSyncedAt: nowIso,
+          lastRemoteDataSha: pushed.sha,
+          lastSyncedDataUpdatedAt: local.updatedAt,
+        }))
+        setSyncState('synced')
+      } catch (err) {
+        if (err instanceof RepoConflictError) {
+          try {
+            const latest = await fetchRepoWorkbenchData(cfg.token, cfg.owner, cfg.repo, cfg.branch)
+            if (latest.exists) {
+              setConflict({
+                localData: dataRef.current,
+                remoteData: latest.data,
+                remoteDataSha: latest.sha,
+              })
+              setSyncState('conflict')
+              return
+            }
+          } catch {
+            // fall through to generic error
+          }
+        }
+        setSyncError(err instanceof Error ? err.message : '推送到私有仓库失败')
+        setSyncState('error')
+      } finally {
+        isSyncingRef.current = false
+      }
+    },
+    [uploadPendingLocalFiles],
+  )
+
+  /** Pull from Private Repo and detect conflict if local also has unsynced edits */
+  const pullFromCloud = useCallback(
+    async (silentIfNoChange = false) => {
+      const cfg = syncConfigRef.current
+      if (!cfg.token || !cfg.owner || !cfg.repo) return
+      if (isSyncingRef.current) return
+
+      isSyncingRef.current = true
+      if (!silentIfNoChange) {
+        setSyncState('syncing')
+      }
+      setSyncError(null)
+
+      try {
+        const remoteRes = await fetchRepoWorkbenchData(cfg.token, cfg.owner, cfg.repo, cfg.branch)
+        const local = dataRef.current
+
+        if (!remoteRes.exists) {
+          // Repo has no workbench-data.json yet; push current local if non-empty
+          if (!isDataEffectivelyEmpty(local)) {
+            const syncedLocal = await uploadPendingLocalFiles(cfg, local)
+            const pushed = await pushRepoWorkbenchData(
+              cfg.token,
+              cfg.owner,
+              cfg.repo,
+              cfg.branch,
+              syncedLocal,
+            )
+            const nowIso = new Date().toISOString()
+            setSyncConfig((prev) => ({
+              ...prev,
+              lastSyncedAt: nowIso,
+              lastRemoteDataSha: pushed.sha,
+              lastSyncedDataUpdatedAt: syncedLocal.updatedAt,
+            }))
+          }
+          setSyncState('synced')
+          return
+        }
+
+        const remoteChangedSinceSync =
+          !cfg.lastRemoteDataSha || remoteRes.sha !== cfg.lastRemoteDataSha
+        const localDirty =
+          Boolean(cfg.lastSyncedDataUpdatedAt) &&
+          local.updatedAt !== cfg.lastSyncedDataUpdatedAt &&
+          !isDataEffectivelyEmpty(local)
+
+        if (remoteRes.data.updatedAt === local.updatedAt) {
+          const nowIso = new Date().toISOString()
+          setSyncConfig((prev) => ({
+            ...prev,
+            lastSyncedAt: nowIso,
+            lastRemoteDataSha: remoteRes.sha,
+            lastSyncedDataUpdatedAt: local.updatedAt,
+          }))
+          setSyncState('synced')
+          return
+        }
+
+        if (localDirty && remoteChangedSinceSync) {
           setConflict({
             localData: local,
-            remoteData: remote.data,
-            remoteGistUpdatedAt: remote.remoteUpdatedAt,
+            remoteData: remoteRes.data,
+            remoteDataSha: remoteRes.sha,
           })
           setSyncState('conflict')
           return
         }
+
+        if (isDataEffectivelyEmpty(local) || remoteRes.data.updatedAt > local.updatedAt) {
+          setData(remoteRes.data)
+          const nowIso = new Date().toISOString()
+          setSyncConfig((prev) => ({
+            ...prev,
+            lastSyncedAt: nowIso,
+            lastRemoteDataSha: remoteRes.sha,
+            lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
+          }))
+          setSyncState('synced')
+        } else {
+          const syncedLocal = await uploadPendingLocalFiles(cfg, local)
+          const pushed = await pushRepoWorkbenchData(
+            cfg.token,
+            cfg.owner,
+            cfg.repo,
+            cfg.branch,
+            syncedLocal,
+            remoteRes.sha,
+          )
+          const nowIso = new Date().toISOString()
+          setSyncConfig((prev) => ({
+            ...prev,
+            lastSyncedAt: nowIso,
+            lastRemoteDataSha: pushed.sha,
+            lastSyncedDataUpdatedAt: syncedLocal.updatedAt,
+          }))
+          setSyncState('synced')
+        }
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : '从私有仓库拉取失败')
+        setSyncState('error')
+      } finally {
+        isSyncingRef.current = false
       }
-
-      const pushed = await pushGistWorkbenchData(cfg.token, cfg.gistId, local)
-      const nowIso = new Date().toISOString()
-      setSyncConfig((prev) => ({
-        ...prev,
-        lastSyncedAt: nowIso,
-        lastRemoteUpdatedAt: pushed.remoteUpdatedAt,
-        lastSyncedDataUpdatedAt: local.updatedAt,
-      }))
-      setSyncState('synced')
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : '推送到私有 Gist 失败')
-      setSyncState('error')
-    } finally {
-      isSyncingRef.current = false
-    }
-  }, [])
-
-  /** Pull from Gist and detect conflict if local also has unsynced edits */
-  const pullFromCloud = useCallback(async (silentIfNoChange = false) => {
-    const cfg = syncConfigRef.current
-    if (!cfg.token || !cfg.gistId) return
-    if (isSyncingRef.current) return
-
-    isSyncingRef.current = true
-    if (!silentIfNoChange) {
-      setSyncState('syncing')
-    }
-    setSyncError(null)
-
-    try {
-      const remote = await fetchGistWorkbenchData(cfg.token, cfg.gistId)
-      const local = dataRef.current
-
-      const remoteChangedSinceSync =
-        !cfg.lastRemoteUpdatedAt || remote.remoteUpdatedAt !== cfg.lastRemoteUpdatedAt
-      const localDirty =
-        Boolean(cfg.lastSyncedDataUpdatedAt) &&
-        local.updatedAt !== cfg.lastSyncedDataUpdatedAt &&
-        !isDataEffectivelyEmpty(local)
-
-      if (remote.data.updatedAt === local.updatedAt) {
-        const nowIso = new Date().toISOString()
-        setSyncConfig((prev) => ({
-          ...prev,
-          lastSyncedAt: nowIso,
-          lastRemoteUpdatedAt: remote.remoteUpdatedAt,
-          lastSyncedDataUpdatedAt: local.updatedAt,
-        }))
-        setSyncState('synced')
-        return
-      }
-
-      if (localDirty && remoteChangedSinceSync) {
-        setConflict({
-          localData: local,
-          remoteData: remote.data,
-          remoteGistUpdatedAt: remote.remoteUpdatedAt,
-        })
-        setSyncState('conflict')
-        return
-      }
-
-      // If remote is newer (or local is empty), adopt remote
-      if (isDataEffectivelyEmpty(local) || remote.data.updatedAt > local.updatedAt) {
-        setData(remote.data)
-        const nowIso = new Date().toISOString()
-        setSyncConfig((prev) => ({
-          ...prev,
-          lastSyncedAt: nowIso,
-          lastRemoteUpdatedAt: remote.remoteUpdatedAt,
-          lastSyncedDataUpdatedAt: remote.data.updatedAt,
-        }))
-        setSyncState('synced')
-      } else {
-        // Local is strictly newer and remote hasn't diverged; push local
-        const pushed = await pushGistWorkbenchData(cfg.token, cfg.gistId, local)
-        const nowIso = new Date().toISOString()
-        setSyncConfig((prev) => ({
-          ...prev,
-          lastSyncedAt: nowIso,
-          lastRemoteUpdatedAt: pushed.remoteUpdatedAt,
-          lastSyncedDataUpdatedAt: local.updatedAt,
-        }))
-        setSyncState('synced')
-      }
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : '从私有 Gist 拉取失败')
-      setSyncState('error')
-    } finally {
-      isSyncingRef.current = false
-    }
-  }, [])
+    },
+    [uploadPendingLocalFiles],
+  )
 
   // Auto-check on mount & window focus
   useEffect(() => {
     const cfg = syncConfigRef.current
-    if (cfg.token && cfg.gistId && cfg.autoSync) {
+    if (cfg.token && cfg.owner && cfg.repo && cfg.autoSync) {
       void pullFromCloud(true)
     }
 
     const handleFocus = () => {
       const current = syncConfigRef.current
-      if (!current.token || !current.gistId || !current.autoSync) return
+      if (!current.token || !current.owner || !current.repo || !current.autoSync) return
       if (conflict) return
       const now = Date.now()
       if (now - lastFocusCheckRef.current < FOCUS_CHECK_COOLDOWN_MS) return
@@ -222,7 +363,7 @@ export function useWorkbench() {
   // Debounced auto-push on local data mutation
   useEffect(() => {
     const cfg = syncConfigRef.current
-    if (!cfg.token || !cfg.gistId || !cfg.autoSync) return
+    if (!cfg.token || !cfg.owner || !cfg.repo || !cfg.autoSync) return
     if (conflict) return
     if (data.updatedAt === cfg.lastSyncedDataUpdatedAt) return
     if (data.updatedAt === new Date(0).toISOString()) return
@@ -241,128 +382,152 @@ export function useWorkbench() {
     }
   }, [data.updatedAt, conflict, pushToCloud])
 
-  /** Connect GitHub Gist using token (and optional explicit Gist ID) */
-  const connectGist = useCallback(
-    async (tokenInput: string, gistIdInput?: string) => {
+  /** Connect to Private GitHub Repo */
+  const connectRepo = useCallback(
+    async (tokenInput: string, ownerInput: string, repoInput: string) => {
       const token = tokenInput.trim()
-      if (!token) throw new Error('请输入 GitHub Personal Access Token')
+      if (!token) throw new Error('请输入 GitHub Fine-grained Personal Access Token')
 
       setSyncState('syncing')
       setSyncError(null)
 
       try {
-        const user = await validateGitHubToken(token)
-        let targetGistId = (gistIdInput || '').trim()
-
-        if (!targetGistId) {
-          const existing = await findExistingWorkbenchGist(token)
-          if (existing) {
-            targetGistId = existing.id
-          }
+        const verified = await verifyPrivateRepoAccess(token, ownerInput, repoInput)
+        const baseCfg: SyncConfig = {
+          token,
+          owner: verified.owner,
+          repo: verified.repo,
+          branch: verified.defaultBranch,
+          autoSync: true,
+          githubLogin: verified.login,
         }
 
+        const remoteRes = await fetchRepoWorkbenchData(
+          token,
+          verified.owner,
+          verified.repo,
+          verified.defaultBranch,
+        )
         const local = dataRef.current
+        const nowIso = new Date().toISOString()
 
-        if (targetGistId) {
-          const remote = await fetchGistWorkbenchData(token, targetGistId)
-          const nowIso = new Date().toISOString()
-
+        if (remoteRes.exists) {
           if (isDataEffectivelyEmpty(local)) {
-            // Fresh device: adopt cloud immediately
-            setData(remote.data)
+            setData(remoteRes.data)
             const nextCfg: SyncConfig = {
-              token,
-              gistId: targetGistId,
-              autoSync: true,
-              githubLogin: user.login,
+              ...baseCfg,
               lastSyncedAt: nowIso,
-              lastRemoteUpdatedAt: remote.remoteUpdatedAt,
-              lastSyncedDataUpdatedAt: remote.data.updatedAt,
+              lastRemoteDataSha: remoteRes.sha,
+              lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
             }
             setSyncConfig(nextCfg)
             saveSyncConfig(nextCfg)
             setSyncState('synced')
-            return { action: 'pulled' as const, login: user.login, gistId: targetGistId }
+            return {
+              action: 'pulled' as const,
+              login: verified.login,
+              fullName: verified.fullName,
+              isPrivate: verified.isPrivate,
+            }
           }
 
-          if (remote.data.updatedAt !== local.updatedAt && !isDataEffectivelyEmpty(remote.data)) {
+          if (remoteRes.data.updatedAt !== local.updatedAt && !isDataEffectivelyEmpty(remoteRes.data)) {
             const nextCfg: SyncConfig = {
-              token,
-              gistId: targetGistId,
-              autoSync: true,
-              githubLogin: user.login,
-              lastRemoteUpdatedAt: remote.remoteUpdatedAt,
+              ...baseCfg,
+              lastRemoteDataSha: remoteRes.sha,
             }
             setSyncConfig(nextCfg)
             saveSyncConfig(nextCfg)
             setConflict({
               localData: local,
-              remoteData: remote.data,
-              remoteGistUpdatedAt: remote.remoteUpdatedAt,
+              remoteData: remoteRes.data,
+              remoteDataSha: remoteRes.sha,
             })
             setSyncState('conflict')
-            return { action: 'conflict' as const, login: user.login, gistId: targetGistId }
+            return {
+              action: 'conflict' as const,
+              login: verified.login,
+              fullName: verified.fullName,
+              isPrivate: verified.isPrivate,
+            }
           }
 
-          // Remote is empty or identical, push local
+          const syncedLocal = await uploadPendingLocalFiles(baseCfg, local)
           const payload =
-            local.updatedAt === new Date(0).toISOString()
-              ? { ...local, updatedAt: nowIso }
-              : local
-          const pushed = await pushGistWorkbenchData(token, targetGistId, payload)
+            syncedLocal.updatedAt === new Date(0).toISOString()
+              ? { ...syncedLocal, updatedAt: nowIso }
+              : syncedLocal
+          const pushed = await pushRepoWorkbenchData(
+            token,
+            verified.owner,
+            verified.repo,
+            verified.defaultBranch,
+            payload,
+            remoteRes.sha,
+          )
           setData(payload)
           const nextCfg: SyncConfig = {
-            token,
-            gistId: targetGistId,
-            autoSync: true,
-            githubLogin: user.login,
+            ...baseCfg,
             lastSyncedAt: nowIso,
-            lastRemoteUpdatedAt: pushed.remoteUpdatedAt,
+            lastRemoteDataSha: pushed.sha,
             lastSyncedDataUpdatedAt: payload.updatedAt,
           }
           setSyncConfig(nextCfg)
           saveSyncConfig(nextCfg)
           setSyncState('synced')
-          return { action: 'pushed' as const, login: user.login, gistId: targetGistId }
+          return {
+            action: 'pushed' as const,
+            login: verified.login,
+            fullName: verified.fullName,
+            isPrivate: verified.isPrivate,
+          }
         }
 
-        // No existing Gist found: create a brand-new private Gist
-        const nowIso = new Date().toISOString()
+        // Fresh private repo: upload any staged files + initial data/workbench-data.json
+        const syncedLocal = await uploadPendingLocalFiles(baseCfg, local)
         const payload =
-          local.updatedAt === new Date(0).toISOString()
-            ? { ...local, updatedAt: nowIso }
-            : local
-        const created = await createPrivateWorkbenchGist(token, payload)
+          syncedLocal.updatedAt === new Date(0).toISOString()
+            ? { ...syncedLocal, updatedAt: nowIso }
+            : syncedLocal
+        const pushed = await pushRepoWorkbenchData(
+          token,
+          verified.owner,
+          verified.repo,
+          verified.defaultBranch,
+          payload,
+        )
         setData(payload)
         const nextCfg: SyncConfig = {
-          token,
-          gistId: created.gistId,
-          autoSync: true,
-          githubLogin: user.login,
+          ...baseCfg,
           lastSyncedAt: nowIso,
-          lastRemoteUpdatedAt: created.remoteUpdatedAt,
+          lastRemoteDataSha: pushed.sha,
           lastSyncedDataUpdatedAt: payload.updatedAt,
         }
         setSyncConfig(nextCfg)
         saveSyncConfig(nextCfg)
         setSyncState('synced')
-        return { action: 'created' as const, login: user.login, gistId: created.gistId }
+        return {
+          action: 'initialized' as const,
+          login: verified.login,
+          fullName: verified.fullName,
+          isPrivate: verified.isPrivate,
+        }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '连接 GitHub 失败'
+        const msg = err instanceof Error ? err.message : '连接私有仓库失败'
         setSyncError(msg)
         setSyncState('error')
         throw new Error(msg)
       }
     },
-    [],
+    [uploadPendingLocalFiles],
   )
 
-  const disconnectGist = useCallback(() => {
+  const disconnectRepo = useCallback(() => {
     if (debounceTimerRef.current) {
       window.clearTimeout(debounceTimerRef.current)
     }
     clearSyncConfig()
-    setSyncConfig({ token: '', gistId: '', autoSync: true })
+    setSyncConfig(createDefaultSyncConfig())
     setSyncState('unconfigured')
     setSyncError(null)
     setConflict(null)
@@ -386,14 +551,14 @@ export function useWorkbench() {
         setSyncConfig((prev) => ({
           ...prev,
           lastSyncedAt: nowIso,
-          lastRemoteUpdatedAt: conflict.remoteGistUpdatedAt,
+          lastRemoteDataSha: conflict.remoteDataSha,
           lastSyncedDataUpdatedAt: conflict.remoteData.updatedAt,
         }))
         setConflict(null)
         setSyncState('synced')
       } else {
         setConflict(null)
-        if (cfg.token && cfg.gistId) {
+        if (cfg.token && cfg.owner && cfg.repo) {
           await pushToCloud(true)
         }
       }
@@ -401,52 +566,370 @@ export function useWorkbench() {
     [conflict, pushToCloud],
   )
 
-  /** Materialize matching recurring rules for `dateStr` cleanly and idempotently */
-  const materializeRecurringForDate = useCallback(
-    (dateStr: string) => {
-      setData((prev) => {
-        const matching = prev.recurringRules.filter(
-          (r) => !r.materializedDates.includes(dateStr) && doesRuleMatchDate(r, dateStr),
+  // --- Attachment & File Library Actions ---
+  const uploadFileAttachment = useCallback(
+    async (
+      file: File,
+      opts?: {
+        date?: string
+        projectId?: string
+        notes?: string
+        attachToTodoId?: string
+        attachToGoalId?: string
+      },
+    ): Promise<AttachmentItem> => {
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        throw new Error(
+          `「${file.name}」超过 20MB 单文件上限，建议使用「添加网盘外链」挂载大文件。`,
         )
-        if (matching.length === 0) return prev
+      }
 
-        const existingOrders = prev.todos
-          .filter((t) => t.date === dateStr)
-          .map((t) => t.order)
-        let nextOrder = existingOrders.length > 0 ? Math.max(...existingOrders) + 1 : 0
-        const nowIso = new Date().toISOString()
+      const compress = Boolean(dataRef.current.compressImages)
+      const processed = await maybeCompressImage(file, compress)
+      if (processed.blob.size > MAX_FILE_SIZE_BYTES) {
+        throw new Error(`「${file.name}」超过 20MB 单文件上限，建议改用外部网盘链接。`)
+      }
 
-        const newTodos: TodoItem[] = matching.map((rule) => ({
-          id: uid('todo'),
-          date: dateStr,
-          title: rule.title,
-          status: 'todo',
-          priority: rule.priority,
-          projectId: rule.projectId,
-          notes: rule.notes,
-          subtasks: [],
-          recurringRuleId: rule.id,
-          order: nextOrder++,
-          createdAt: nowIso,
-        }))
+      const id = uid('att')
+      const dateStr = opts?.date || getTodayStr()
+      const category = classifyFile(processed.name, processed.mimeType)
+      const cfg = syncConfigRef.current
+      const isConnected = Boolean(cfg.token && cfg.owner && cfg.repo)
+      const repoPath = buildRepoFilePath(dateStr, id, processed.name)
 
-        const matchedIds = new Set(matching.map((r) => r.id))
-        const updatedRules = prev.recurringRules.map((r) =>
-          matchedIds.has(r.id)
-            ? { ...r, materializedDates: [...r.materializedDates, dateStr] }
-            : r,
-        )
+      await putCachedFile(id, processed.blob)
 
-        return {
-          ...prev,
-          updatedAt: nowIso,
-          todos: [...prev.todos, ...newTodos],
-          recurringRules: updatedRules,
+      const newItem: AttachmentItem = {
+        id,
+        kind: 'file',
+        name: processed.name,
+        mimeType: processed.mimeType,
+        size: processed.blob.size,
+        category,
+        date: dateStr,
+        projectId: opts?.projectId || undefined,
+        notes: opts?.notes?.trim() || '',
+        repoPath: isConnected ? repoPath : undefined,
+        syncStatus: isConnected ? 'uploading' : 'local_only',
+        createdAt: new Date().toISOString(),
+      }
+
+      mutateData((prev) => ({
+        ...prev,
+        attachments: [newItem, ...prev.attachments],
+        todos: opts?.attachToTodoId
+          ? prev.todos.map((t) =>
+              t.id === opts.attachToTodoId
+                ? {
+                    ...t,
+                    attachmentIds: [...new Set([...(t.attachmentIds || []), id])],
+                  }
+                : t,
+            )
+          : prev.todos,
+        weeklyGoals: opts?.attachToGoalId
+          ? prev.weeklyGoals.map((g) =>
+              g.id === opts.attachToGoalId
+                ? {
+                    ...g,
+                    attachmentIds: [...new Set([...(g.attachmentIds || []), id])],
+                  }
+                : g,
+            )
+          : prev.weeklyGoals,
+      }))
+
+      if (isConnected) {
+        try {
+          const uploaded = await uploadRepoAttachmentFile(
+            cfg.token,
+            cfg.owner,
+            cfg.repo,
+            cfg.branch,
+            repoPath,
+            processed.blob,
+            processed.name,
+          )
+          const syncedItem: AttachmentItem = {
+            ...newItem,
+            repoPath: uploaded.repoPath,
+            gitSha: uploaded.gitSha,
+            syncStatus: 'synced',
+            syncError: undefined,
+          }
+          mutateData((prev) => ({
+            ...prev,
+            attachments: prev.attachments.map((a) => (a.id === id ? syncedItem : a)),
+          }))
+          return syncedItem
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '上传失败，已暂存到本地浏览器'
+          const fallbackItem: AttachmentItem = {
+            ...newItem,
+            syncStatus: 'local_only',
+            syncError: msg,
+          }
+          mutateData((prev) => ({
+            ...prev,
+            attachments: prev.attachments.map((a) => (a.id === id ? fallbackItem : a)),
+          }))
+          return fallbackItem
         }
-      })
+      }
+
+      return newItem
     },
-    [],
+    [mutateData],
   )
+
+  const addExternalLinkAttachment = useCallback(
+    (input: {
+      name: string
+      url: string
+      date?: string
+      projectId?: string
+      notes?: string
+      attachToTodoId?: string
+      attachToGoalId?: string
+    }): AttachmentItem | null => {
+      const name = input.name.trim()
+      const rawUrl = input.url.trim()
+      if (!name || !rawUrl) return null
+      const normalizedUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`
+
+      const id = uid('att')
+      const item: AttachmentItem = {
+        id,
+        kind: 'link',
+        name,
+        mimeType: 'text/uri-list',
+        size: 0,
+        category: 'link',
+        date: input.date || getTodayStr(),
+        projectId: input.projectId || undefined,
+        notes: input.notes?.trim() || '',
+        externalUrl: normalizedUrl,
+        syncStatus: 'synced',
+        createdAt: new Date().toISOString(),
+      }
+
+      mutateData((prev) => ({
+        ...prev,
+        attachments: [item, ...prev.attachments],
+        todos: input.attachToTodoId
+          ? prev.todos.map((t) =>
+              t.id === input.attachToTodoId
+                ? {
+                    ...t,
+                    attachmentIds: [...new Set([...(t.attachmentIds || []), id])],
+                  }
+                : t,
+            )
+          : prev.todos,
+        weeklyGoals: input.attachToGoalId
+          ? prev.weeklyGoals.map((g) =>
+              g.id === input.attachToGoalId
+                ? {
+                    ...g,
+                    attachmentIds: [...new Set([...(g.attachmentIds || []), id])],
+                  }
+                : g,
+            )
+          : prev.weeklyGoals,
+      }))
+
+      return item
+    },
+    [mutateData],
+  )
+
+  const resolveAttachmentBlob = useCallback(async (attachment: AttachmentItem): Promise<Blob> => {
+    const cached = await getCachedFile(attachment.id)
+    if (cached) return cached
+
+    const cfg = syncConfigRef.current
+    if (!cfg.token || !cfg.owner || !cfg.repo) {
+      throw new Error('该文件不在当前浏览器缓存中，请先配置私有仓库同步以拉取云端文件。')
+    }
+
+    if (!attachment.gitSha && !attachment.repoPath) {
+      throw new Error('该文件尚未同步到私有仓库，请回到最初上传的设备先完成同步。')
+    }
+
+    const blob = await downloadRepoAttachmentBlob(
+      cfg.token,
+      cfg.owner,
+      cfg.repo,
+      cfg.branch,
+      attachment.mimeType,
+      attachment.gitSha,
+      attachment.repoPath,
+    )
+    await putCachedFile(attachment.id, blob)
+    return blob
+  }, [])
+
+  const updateAttachment = useCallback(
+    (id: string, patch: Partial<Pick<AttachmentItem, 'name' | 'projectId' | 'notes' | 'externalUrl'>>) => {
+      mutateData((prev) => ({
+        ...prev,
+        attachments: prev.attachments.map((a) => (a.id === id ? { ...a, ...patch } : a)),
+      }))
+    },
+    [mutateData],
+  )
+
+  const linkAttachmentToTodo = useCallback(
+    (todoId: string, attachmentId: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        todos: prev.todos.map((t) =>
+          t.id === todoId
+            ? { ...t, attachmentIds: [...new Set([...(t.attachmentIds || []), attachmentId])] }
+            : t,
+        ),
+      }))
+    },
+    [mutateData],
+  )
+
+  const unlinkAttachmentFromTodo = useCallback(
+    (todoId: string, attachmentId: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        todos: prev.todos.map((t) =>
+          t.id === todoId
+            ? {
+                ...t,
+                attachmentIds: (t.attachmentIds || []).filter((id) => id !== attachmentId),
+              }
+            : t,
+        ),
+      }))
+    },
+    [mutateData],
+  )
+
+  const linkAttachmentToGoal = useCallback(
+    (goalId: string, attachmentId: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        weeklyGoals: prev.weeklyGoals.map((g) =>
+          g.id === goalId
+            ? { ...g, attachmentIds: [...new Set([...(g.attachmentIds || []), attachmentId])] }
+            : g,
+        ),
+      }))
+    },
+    [mutateData],
+  )
+
+  const unlinkAttachmentFromGoal = useCallback(
+    (goalId: string, attachmentId: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        weeklyGoals: prev.weeklyGoals.map((g) =>
+          g.id === goalId
+            ? {
+                ...g,
+                attachmentIds: (g.attachmentIds || []).filter((id) => id !== attachmentId),
+              }
+            : g,
+        ),
+      }))
+    },
+    [mutateData],
+  )
+
+  /** Permanently deletes file from File Library, IndexedDB, all references, and Private Repo */
+  const deleteAttachmentPermanently = useCallback(
+    async (id: string) => {
+      const target = dataRef.current.attachments.find((a) => a.id === id)
+      await deleteCachedFile(id)
+
+      mutateData((prev) => ({
+        ...prev,
+        attachments: prev.attachments.filter((a) => a.id !== id),
+        todos: prev.todos.map((t) =>
+          t.attachmentIds?.includes(id)
+            ? { ...t, attachmentIds: t.attachmentIds.filter((aid) => aid !== id) }
+            : t,
+        ),
+        weeklyGoals: prev.weeklyGoals.map((g) =>
+          g.attachmentIds?.includes(id)
+            ? { ...g, attachmentIds: g.attachmentIds.filter((aid) => aid !== id) }
+            : g,
+        ),
+      }))
+
+      const cfg = syncConfigRef.current
+      if (target && target.kind === 'file' && target.repoPath && cfg.token && cfg.owner && cfg.repo) {
+        try {
+          await deleteRepoAttachmentFile(
+            cfg.token,
+            cfg.owner,
+            cfg.repo,
+            cfg.branch,
+            target.repoPath,
+            target.gitSha,
+          )
+        } catch {
+          // Index already cleaned; repo cleanup failure won't block UI
+        }
+      }
+    },
+    [mutateData],
+  )
+
+  const setCompressImages = useCallback(
+    (enabled: boolean) => {
+      mutateData((prev) => ({ ...prev, compressImages: enabled }))
+    },
+    [mutateData],
+  )
+
+  /** Materialize matching recurring rules for `dateStr` cleanly and idempotently */
+  const materializeRecurringForDate = useCallback((dateStr: string) => {
+    setData((prev) => {
+      const matching = prev.recurringRules.filter(
+        (r) => !r.materializedDates.includes(dateStr) && doesRuleMatchDate(r, dateStr),
+      )
+      if (matching.length === 0) return prev
+
+      const existingOrders = prev.todos.filter((t) => t.date === dateStr).map((t) => t.order)
+      let nextOrder = existingOrders.length > 0 ? Math.max(...existingOrders) + 1 : 0
+      const nowIso = new Date().toISOString()
+
+      const newTodos: TodoItem[] = matching.map((rule) => ({
+        id: uid('todo'),
+        date: dateStr,
+        title: rule.title,
+        status: 'todo',
+        priority: rule.priority,
+        projectId: rule.projectId,
+        notes: rule.notes,
+        subtasks: [],
+        attachmentIds: [],
+        recurringRuleId: rule.id,
+        order: nextOrder++,
+        createdAt: nowIso,
+      }))
+
+      const matchedIds = new Set(matching.map((r) => r.id))
+      const updatedRules = prev.recurringRules.map((r) =>
+        matchedIds.has(r.id)
+          ? { ...r, materializedDates: [...r.materializedDates, dateStr] }
+          : r,
+      )
+
+      return {
+        ...prev,
+        updatedAt: nowIso,
+        todos: [...prev.todos, ...newTodos],
+        recurringRules: updatedRules,
+      }
+    })
+  }, [])
 
   // --- Todo mutations ---
   const addTodo = useCallback(
@@ -473,6 +956,7 @@ export function useWorkbench() {
           weeklyGoalId: input.weeklyGoalId || undefined,
           notes: input.notes?.trim() || '',
           subtasks: [],
+          attachmentIds: [],
           order: nextOrder,
           createdAt: new Date().toISOString(),
         }
@@ -490,9 +974,7 @@ export function useWorkbench() {
           if (t.id !== id) return t
           const nextStatus = patch.status ?? t.status
           const completedAt =
-            nextStatus === 'done'
-              ? t.completedAt || new Date().toISOString()
-              : undefined
+            nextStatus === 'done' ? t.completedAt || new Date().toISOString() : undefined
           return { ...t, ...patch, completedAt }
         }),
       }))
@@ -580,9 +1062,7 @@ export function useWorkbench() {
       mutateData((prev) => ({
         ...prev,
         todos: prev.todos.map((t) =>
-          t.id === todoId
-            ? { ...t, subtasks: t.subtasks.filter((s) => s.id !== subtaskId) }
-            : t,
+          t.id === todoId ? { ...t, subtasks: t.subtasks.filter((s) => s.id !== subtaskId) } : t,
         ),
       }))
     },
@@ -594,9 +1074,7 @@ export function useWorkbench() {
       if (todoIds.length === 0) return
       const idSet = new Set(todoIds)
       mutateData((prev) => {
-        const existingOrders = prev.todos
-          .filter((t) => t.date === targetDate)
-          .map((t) => t.order)
+        const existingOrders = prev.todos.filter((t) => t.date === targetDate).map((t) => t.order)
         let nextOrder = existingOrders.length > 0 ? Math.max(...existingOrders) + 1 : 0
         return {
           ...prev,
@@ -651,6 +1129,7 @@ export function useWorkbench() {
           progressMode: input.progressMode,
           manualProgress: 0,
           milestones: [],
+          attachmentIds: [],
           createdAt: new Date().toISOString(),
         }
         return { ...prev, weeklyGoals: [...prev.weeklyGoals, goal] }
@@ -830,7 +1309,6 @@ export function useWorkbench() {
             ? { ...r, skippedDates: [...r.skippedDates, dateStr] }
             : r,
         ),
-        // Also remove uncompleted generated instance for that date if present
         todos: prev.todos.filter(
           (t) => !(t.recurringRuleId === ruleId && t.date === dateStr && t.status !== 'done'),
         ),
@@ -884,6 +1362,9 @@ export function useWorkbench() {
         recurringRules: prev.recurringRules.map((r) =>
           r.projectId === id ? { ...r, projectId: undefined } : r,
         ),
+        attachments: prev.attachments.map((a) =>
+          a.projectId === id ? { ...a, projectId: undefined } : a,
+        ),
       }))
     },
     [mutateData],
@@ -891,10 +1372,13 @@ export function useWorkbench() {
 
   // --- Bulk Data Controls ---
   const loadSampleDataset = useCallback(() => {
-    setData(createSampleData())
+    void seedSampleAttachmentBlobs().then(() => {
+      setData(createSampleData())
+    })
   }, [])
 
   const clearAllData = useCallback(() => {
+    void clearAllCachedFiles()
     setData({
       ...createEmptyData(),
       updatedAt: new Date().toISOString(),
@@ -919,12 +1403,22 @@ export function useWorkbench() {
     syncState,
     syncError,
     conflict,
-    connectGist,
-    disconnectGist,
+    connectRepo,
+    disconnectRepo,
     toggleAutoSync,
     pushToCloud,
     pullFromCloud,
     resolveConflict,
+    uploadFileAttachment,
+    addExternalLinkAttachment,
+    resolveAttachmentBlob,
+    updateAttachment,
+    linkAttachmentToTodo,
+    unlinkAttachmentFromTodo,
+    linkAttachmentToGoal,
+    unlinkAttachmentFromGoal,
+    deleteAttachmentPermanently,
+    setCompressImages,
     materializeRecurringForDate,
     addTodo,
     updateTodo,

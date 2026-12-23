@@ -386,21 +386,33 @@ export function generateWeeklyMarkdownReport(data: WorkbenchData, weekStart: str
     lines.push('')
   }
 
+  const attachmentMap = new Map(data.attachments.map((a) => [a.id, a.name]))
+  const cleanExternalMarkdown = (md: string) =>
+    md
+      .replace(/!\[([^\]]*)\]\(wb-file:\/\/([^)]+)\)/g, (_m, alt: string, id: string) => {
+        const label = attachmentMap.get(id) || alt || '图片附件'
+        return `[图片附件：${label}]`
+      })
+      .replace(/\[([^\]]*)\]\(wb-file:\/\/([^)]+)\)/g, (_m, label: string, id: string) => {
+        const name = attachmentMap.get(id) || label || '文件附件'
+        return `[附件：${name}]`
+      })
+
   if (retro && (retro.highlights.trim() || retro.blockers.trim() || retro.nextWeekFocus.trim())) {
     lines.push(`## ${pendingTodos.length > 0 ? '五' : '四'}、周复盘与下周计划`)
     if (retro.highlights.trim()) {
       lines.push('### 本周亮点')
-      lines.push(retro.highlights.trim())
+      lines.push(cleanExternalMarkdown(retro.highlights.trim()))
       lines.push('')
     }
     if (retro.blockers.trim()) {
       lines.push('### 遇到卡点')
-      lines.push(retro.blockers.trim())
+      lines.push(cleanExternalMarkdown(retro.blockers.trim()))
       lines.push('')
     }
     if (retro.nextWeekFocus.trim()) {
       lines.push('### 下周重点')
-      lines.push(retro.nextWeekFocus.trim())
+      lines.push(cleanExternalMarkdown(retro.nextWeekFocus.trim()))
       lines.push('')
     }
   }

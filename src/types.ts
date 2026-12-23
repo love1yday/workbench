@@ -6,7 +6,40 @@ export type GoalProgressMode = 'auto' | 'manual'
 
 export type RecurrenceFrequency = 'daily' | 'workdays' | 'weekly' | 'monthly'
 
-export type ActiveTab = 'today' | 'weekly' | 'analytics' | 'recurring' | 'projects'
+export type ActiveTab = 'today' | 'weekly' | 'files' | 'analytics' | 'recurring' | 'projects'
+
+export type AttachmentKind = 'file' | 'link'
+
+export type AttachmentCategory =
+  | 'image'
+  | 'pdf'
+  | 'office'
+  | 'text'
+  | 'archive'
+  | 'other'
+  | 'link'
+
+export type AttachmentSyncStatus = 'local_only' | 'uploading' | 'synced' | 'error'
+
+export interface AttachmentItem {
+  id: string
+  kind: AttachmentKind
+  name: string
+  mimeType: string
+  size: number // bytes; 0 for external links
+  category: AttachmentCategory
+  date: string // YYYY-MM-DD
+  projectId?: string
+  notes: string
+  // For kind === 'file'
+  repoPath?: string // e.g. files/2026-12/abcd1234-report.pdf
+  gitSha?: string // Git blob SHA for authenticated download via Git Blobs API
+  syncStatus: AttachmentSyncStatus
+  syncError?: string
+  // For kind === 'link'
+  externalUrl?: string
+  createdAt: string
+}
 
 export interface Subtask {
   id: string
@@ -32,6 +65,7 @@ export interface TodoItem {
   weeklyGoalId?: string
   notes: string
   subtasks: Subtask[]
+  attachmentIds?: string[]
   recurringRuleId?: string
   rolledOverFrom?: string
   order: number
@@ -55,6 +89,7 @@ export interface WeeklyGoal {
   progressMode: GoalProgressMode
   manualProgress: number // 0..100
   milestones: GoalMilestone[]
+  attachmentIds?: string[]
   createdAt: string
 }
 
@@ -96,16 +131,20 @@ export interface WorkbenchData {
   dailyNotes: Record<string, DailyNote>
   weeklyRetros: Record<string, WeeklyRetro>
   recurringRules: RecurringRule[]
+  attachments: AttachmentItem[]
   dismissedRolloverDates: string[]
+  compressImages?: boolean
 }
 
 export interface SyncConfig {
   token: string
-  gistId: string
+  owner: string
+  repo: string
+  branch: string
   autoSync: boolean
   githubLogin?: string
   lastSyncedAt?: string
-  lastRemoteUpdatedAt?: string
+  lastRemoteDataSha?: string
   lastSyncedDataUpdatedAt?: string
 }
 
@@ -120,5 +159,5 @@ export type SyncState =
 export interface SyncConflict {
   localData: WorkbenchData
   remoteData: WorkbenchData
-  remoteGistUpdatedAt: string
+  remoteDataSha: string
 }

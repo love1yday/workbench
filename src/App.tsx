@@ -3,9 +3,10 @@ import {
   AlertTriangle,
   BarChart3,
   CheckSquare,
-  Cloud,
   CloudOff,
+  FolderArchive,
   FolderKanban,
+  Lock,
   Moon,
   RefreshCw,
   Repeat,
@@ -14,13 +15,15 @@ import {
 } from 'lucide-react'
 import { AnalyticsView } from './components/AnalyticsView'
 import { ConflictModal } from './components/ConflictModal'
+import { FilePreviewModal } from './components/FilePreviewModal'
+import { FilesView } from './components/FilesView'
 import { ProjectsView } from './components/ProjectsView'
 import { RecurringView } from './components/RecurringView'
 import { SyncSettingsModal } from './components/SyncSettingsModal'
 import { TodayView } from './components/TodayView'
 import { WeeklyView } from './components/WeeklyView'
 import { useWorkbench } from './hooks/useWorkbench'
-import type { ActiveTab } from './types'
+import type { ActiveTab, AttachmentItem } from './types'
 import { formatRelativeTime, getTodayStr, getWeekStart } from './utils/dates'
 import { loadTheme, saveTheme } from './utils/storage'
 
@@ -32,6 +35,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'today', label: '今日工作台', shortLabel: '今日', icon: CheckSquare },
   { id: 'weekly', label: '每周目标与复盘', shortLabel: '周目标', icon: Target },
+  { id: 'files', label: '文件资料库', shortLabel: '文件', icon: FolderArchive },
   { id: 'analytics', label: '完成度统计', shortLabel: '统计', icon: BarChart3 },
   { id: 'recurring', label: '周期重复任务', shortLabel: '重复', icon: Repeat },
   { id: 'projects', label: '项目与标签', shortLabel: '项目', icon: FolderKanban },
@@ -46,11 +50,21 @@ export function App() {
   )
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadTheme())
   const [syncModalOpen, setSyncModalOpen] = useState(false)
+  const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null)
 
   const today = getTodayStr()
+  const isRepoConnected = Boolean(wb.syncConfig.token && wb.syncConfig.owner && wb.syncConfig.repo)
+
   const todayPendingCount = useMemo(
     () => wb.data.todos.filter((t) => t.date === today && t.status !== 'done').length,
     [wb.data.todos, today],
+  )
+
+  const filesCount = wb.data.attachments.length
+
+  const projectMap = useMemo(
+    () => new Map(wb.data.projects.map((p) => [p.id, p])),
+    [wb.data.projects],
   )
 
   const handleToggleTheme = () => {
@@ -72,7 +86,7 @@ export function App() {
         return {
           text: `已同步 · ${formatRelativeTime(wb.syncConfig.lastSyncedAt)}`,
           dot: 'bg-emerald-500',
-          icon: Cloud,
+          icon: Lock,
           spin: false,
         }
       case 'conflict':
@@ -91,22 +105,28 @@ export function App() {
         }
       case 'idle':
         return {
-          text: 'Gist 已连接',
+          text: '私有仓库已连接',
           dot: 'bg-emerald-500',
-          icon: Cloud,
+          icon: Lock,
           spin: false,
         }
       default:
         return {
           text: '仅本地 · 配置同步',
           dot: 'bg-zinc-400',
-          icon: Cloud,
+          icon: Lock,
           spin: false,
         }
     }
   }, [wb.syncState, wb.syncConfig.lastSyncedAt])
 
   const SyncIcon = syncBadge.icon
+
+  // Keep live preview attachment synced if metadata updates
+  const livePreviewAttachment = useMemo(() => {
+    if (!previewAttachment) return null
+    return wb.data.attachments.find((a) => a.id === previewAttachment.id) || previewAttachment
+  }, [previewAttachment, wb.data.attachments])
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--bg-page)] text-[var(--text-primary)] md:flex-row">
@@ -127,6 +147,12 @@ export function App() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon
             const active = activeTab === item.id
+            const badgeCount =
+              item.id === 'today'
+                ? todayPendingCount
+                : item.id === 'files'
+                  ? filesCount
+                  : 0
             return (
               <button
                 key={item.id}
@@ -147,9 +173,9 @@ export function App() {
                   />
                   {item.label}
                 </span>
-                {item.id === 'today' && todayPendingCount > 0 && (
+                {badgeCount > 0 && (
                   <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] ring-1 ring-[var(--border-hairline)] tabular-nums">
-                    {todayPendingCount}
+                    {badgeCount}
                   </span>
                 )}
               </button>
@@ -247,6 +273,12 @@ export function App() {
               onSaveDailyNote={wb.saveDailyNote}
               onLoadSample={wb.loadSampleDataset}
               onMaterializeRecurring={wb.materializeRecurringForDate}
+              onUploadFile={wb.uploadFileAttachment}
+              onAddExternalLink={wb.addExternalLinkAttachment}
+              onLinkAttachmentToTodo={wb.linkAttachmentToTodo}
+              onUnlinkAttachmentFromTodo={wb.unlinkAttachmentFromTodo}
+              onPreviewAttachment={setPreviewAttachment}
+              onResolveBlob={wb.resolveAttachmentBlob}
             />
           )}
 
@@ -264,6 +296,28 @@ export function App() {
               onAddLinkedTodo={wb.addTodo}
               onToggleTodoDone={wb.toggleTodoDone}
               onSaveRetro={wb.saveWeeklyRetro}
+              onUploadFile={wb.uploadFileAttachment}
+              onAddExternalLink={wb.addExternalLinkAttachment}
+              onLinkAttachmentToGoal={wb.linkAttachmentToGoal}
+              onUnlinkAttachmentFromGoal={wb.unlinkAttachmentFromGoal}
+              onPreviewAttachment={setPreviewAttachment}
+              onResolveBlob={wb.resolveAttachmentBlob}
+            />
+          )}
+
+          {activeTab === 'files' && (
+            <FilesView
+              data={wb.data}
+              isRepoConnected={isRepoConnected}
+              onUploadFile={wb.uploadFileAttachment}
+              onAddExternalLink={wb.addExternalLinkAttachment}
+              onUpdateAttachment={wb.updateAttachment}
+              onDeleteAttachment={wb.deleteAttachmentPermanently}
+              onPreviewAttachment={setPreviewAttachment}
+              onResolveBlob={wb.resolveAttachmentBlob}
+              onToggleCompressImages={wb.setCompressImages}
+              onSyncNow={() => wb.pushToCloud(false)}
+              onOpenSyncSettings={() => setSyncModalOpen(true)}
             />
           )}
 
@@ -301,7 +355,7 @@ export function App() {
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="移动端导航"
-        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur md:hidden"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon
@@ -312,7 +366,9 @@ export function App() {
               type="button"
               onClick={() => setActiveTab(item.id)}
               className={`flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] ${
-                active ? 'font-semibold text-blue-600 dark:text-blue-400' : 'text-[var(--text-muted)]'
+                active
+                  ? 'font-semibold text-blue-600 dark:text-blue-400'
+                  : 'text-[var(--text-muted)]'
               }`}
             >
               <Icon className="h-4 w-4" />
@@ -330,14 +386,26 @@ export function App() {
         syncConfig={wb.syncConfig}
         syncState={wb.syncState}
         syncError={wb.syncError}
-        onConnect={wb.connectGist}
-        onDisconnect={wb.disconnectGist}
+        onConnect={wb.connectRepo}
+        onDisconnect={wb.disconnectRepo}
         onToggleAutoSync={wb.toggleAutoSync}
         onPull={() => wb.pullFromCloud(false)}
         onPush={() => wb.pushToCloud(false)}
         onImportJson={wb.importJsonData}
         onLoadSample={wb.loadSampleDataset}
         onClearAll={wb.clearAllData}
+      />
+
+      {/* Global Private File Preview Modal */}
+      <FilePreviewModal
+        attachment={livePreviewAttachment}
+        project={
+          livePreviewAttachment?.projectId
+            ? projectMap.get(livePreviewAttachment.projectId)
+            : undefined
+        }
+        onClose={() => setPreviewAttachment(null)}
+        resolveBlob={wb.resolveAttachmentBlob}
       />
 
       {/* Conflict Resolution Modal */}

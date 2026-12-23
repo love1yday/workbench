@@ -11,6 +11,7 @@ import {
   Eye,
   FileText,
   Link2,
+  Paperclip,
   PenLine,
   Plus,
   SlidersHorizontal,
@@ -18,7 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { GoalProgressMode, Priority, WeeklyGoal, WorkbenchData } from '../types'
+import type { AttachmentItem, GoalProgressMode, Priority, WeeklyGoal, WorkbenchData } from '../types'
 import {
   computeGoalProgress,
   computeWeekGoalStats,
@@ -34,6 +35,7 @@ import {
   getTodayStr,
   getWeekStart,
 } from '../utils/dates'
+import { AttachmentSection } from './AttachmentSection'
 import { MarkdownView } from './MarkdownView'
 
 interface WeeklyViewProps {
@@ -65,6 +67,25 @@ interface WeeklyViewProps {
     weekStart: string,
     patch: Partial<{ highlights: string; blockers: string; nextWeekFocus: string }>,
   ) => void
+  onUploadFile: (
+    file: File,
+    opts?: {
+      date?: string
+      projectId?: string
+      attachToGoalId?: string
+    },
+  ) => Promise<AttachmentItem>
+  onAddExternalLink: (input: {
+    name: string
+    url: string
+    date?: string
+    projectId?: string
+    attachToGoalId?: string
+  }) => AttachmentItem | null
+  onLinkAttachmentToGoal: (goalId: string, attachmentId: string) => void
+  onUnlinkAttachmentFromGoal: (goalId: string, attachmentId: string) => void
+  onPreviewAttachment: (attachment: AttachmentItem) => void
+  onResolveBlob: (attachment: AttachmentItem) => Promise<Blob>
 }
 
 export const WeeklyView: React.FC<WeeklyViewProps> = ({
@@ -80,6 +101,12 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
   onAddLinkedTodo,
   onToggleTodoDone,
   onSaveRetro,
+  onUploadFile,
+  onAddExternalLink,
+  onLinkAttachmentToGoal,
+  onUnlinkAttachmentFromGoal,
+  onPreviewAttachment,
+  onResolveBlob,
 }) => {
   const today = getTodayStr()
   const thisWeekStart = getWeekStart(today)
@@ -96,6 +123,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
   const [todoDrafts, setTodoDrafts] = useState<Record<string, string>>({})
 
   const [retroPreview, setRetroPreview] = useState(false)
+  const [retroUploadError, setRetroUploadError] = useState<string | null>(null)
   const [reportModalOpen, setReportModalOpen] = useState(false)
   const [reportPreviewMode, setReportPreviewMode] = useState<'raw' | 'preview'>('raw')
   const [copiedReport, setCopiedReport] = useState(false)
@@ -131,6 +159,47 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
     () => (reportModalOpen ? generateWeeklyMarkdownReport(data, weekStart) : ''),
     [reportModalOpen, data, weekStart],
   )
+
+  const handleRetroPaste = async (
+    field: 'highlights' | 'blockers' | 'nextWeekFocus',
+    e: React.ClipboardEvent<HTMLTextAreaElement>,
+  ) => {
+    const files: File[] = []
+    for (const item of Array.from(e.clipboardData.items || [])) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile()
+        if (f) files.push(f)
+      }
+    }
+    if (files.length === 0) return
+
+    e.preventDefault()
+    setRetroUploadError(null)
+    try {
+      const snippets: string[] = []
+      for (const file of files) {
+        const named =
+          file.name && file.name !== 'image.png'
+            ? file
+            : new File(
+                [file],
+                `复盘截图-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.png`,
+                { type: file.type || 'image/png' },
+              )
+        const att = await onUploadFile(named, { date: isCurrentWeek ? today : weekStart })
+        snippets.push(
+          att.category === 'image'
+            ? `![${att.name}](wb-file://${att.id})`
+            : `[${att.name}](wb-file://${att.id})`,
+        )
+      }
+      const cur = retro[field]
+      const next = cur.trim() ? `${cur.trimEnd()}\n${snippets.join('\n')}` : snippets.join('\n')
+      onSaveRetro(weekStart, { [field]: next })
+    } catch (err) {
+      setRetroUploadError(err instanceof Error ? err.message : '粘贴文件失败')
+    }
+  }
 
   const handleCreateGoal = (e: React.FormEvent) => {
     e.preventDefault()
@@ -251,10 +320,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left: Weekly Goals */}
         <section className="space-y-4 lg:col-span-7">
-          <form
-            onSubmit={handleCreateGoal}
-            className="surface-card rounded-xl p-4"
-          >
+          <form onSubmit={handleCreateGoal} className="surface-card rounded-xl p-4">
             <div className="flex items-center gap-2.5">
               <Target className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
               <input
@@ -334,7 +400,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
 
           {weekGoals.length === 0 ? (
             <div className="surface-card rounded-xl px-6 py-12 text-center text-xs text-[var(--text-muted)]">
-              该周尚未设定核心目标。建议每周聚焦 2–4 个关键目标，并将每日待办关联过来。
+              该周尚未设定核心目标。建议每周聚焦 2–4 个关键目标，并将每日待办或交付物关联过来。
             </div>
           ) : (
             <div className="space-y-3">
@@ -347,6 +413,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                 const expanded = expandedGoalId === goal.id
                 const msDraft = milestoneDrafts[goal.id] || ''
                 const tdDraft = todoDrafts[goal.id] || ''
+                const attCount = (goal.attachmentIds || []).length
 
                 return (
                   <article key={goal.id} className="surface-card overflow-hidden rounded-xl">
@@ -391,6 +458,12 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                                 </>
                               )}
                             </button>
+                            {attCount > 0 && (
+                              <span className="inline-flex items-center gap-0.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] tabular-nums">
+                                <Paperclip className="h-2.5 w-2.5" />
+                                {attCount}
+                              </span>
+                            )}
                           </div>
 
                           <h3 className="mt-2 text-sm font-semibold text-[var(--text-primary)]">
@@ -424,7 +497,6 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                         </div>
                       </div>
 
-                      {/* Progress Bar */}
                       <div className="mt-3">
                         <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
                           <div
@@ -445,7 +517,9 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                             onClick={() => setExpandedGoalId(expanded ? null : goal.id)}
                             className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                           >
-                            {expanded ? '收起拆解' : `拆解与关联待办 (${linkedTodos.length})`}
+                            {expanded
+                              ? '收起详情'
+                              : `拆解、待办 (${linkedTodos.length}) 与附件 (${attCount})`}
                             {expanded ? (
                               <ChevronUp className="h-3.5 w-3.5" />
                             ) : (
@@ -455,7 +529,6 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                         </div>
                       </div>
 
-                      {/* Manual Slider when manual mode & no milestones */}
                       {goal.progressMode === 'manual' && goal.milestones.length === 0 && (
                         <div className="mt-3 flex items-center gap-3 rounded-lg bg-[var(--bg-subtle)]/70 px-3 py-2">
                           <span className="text-[11px] text-[var(--text-muted)]">手动进度</span>
@@ -478,10 +551,8 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                       )}
                     </div>
 
-                    {/* Expanded Detail: Milestones + Linked Todos */}
                     {expanded && (
                       <div className="space-y-4 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-4">
-                        {/* Description Edit */}
                         <input
                           type="text"
                           value={goal.description}
@@ -490,10 +561,10 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                           className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none"
                         />
 
-                        {/* Milestones (active in manual mode, or adding one switches cleanly to manual) */}
+                        {/* Milestones */}
                         <div className="space-y-2">
-                          <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-                            <span>关键里程碑（勾选自动更新手动进度）</span>
+                          <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                            关键里程碑（勾选自动更新手动进度）
                           </div>
                           {goal.milestones.length > 0 && (
                             <ul className="space-y-1">
@@ -539,7 +610,10 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                               type="text"
                               value={msDraft}
                               onChange={(e) =>
-                                setMilestoneDrafts((prev) => ({ ...prev, [goal.id]: e.target.value }))
+                                setMilestoneDrafts((prev) => ({
+                                  ...prev,
+                                  [goal.id]: e.target.value,
+                                }))
                               }
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter' && msDraft.trim()) {
@@ -650,6 +724,34 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                             </button>
                           </div>
                         </div>
+
+                        {/* Goal Attachments */}
+                        <div className="border-t border-[var(--border-hairline)] pt-3">
+                          <AttachmentSection
+                            label="目标交付物与资料"
+                            attachedIds={goal.attachmentIds || []}
+                            allAttachments={data.attachments}
+                            onUploadFile={(file) =>
+                              onUploadFile(file, {
+                                date: isCurrentWeek ? today : weekStart,
+                                projectId: goal.projectId,
+                                attachToGoalId: goal.id,
+                              })
+                            }
+                            onAddExternalLink={(name, url) =>
+                              onAddExternalLink({
+                                name,
+                                url,
+                                date: isCurrentWeek ? today : weekStart,
+                                projectId: goal.projectId,
+                                attachToGoalId: goal.id,
+                              })
+                            }
+                            onLinkExisting={(attId) => onLinkAttachmentToGoal(goal.id, attId)}
+                            onUnlink={(attId) => onUnlinkAttachmentFromGoal(goal.id, attId)}
+                            onPreview={onPreviewAttachment}
+                          />
+                        </div>
                       </div>
                     )}
                   </article>
@@ -666,7 +768,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
               <div>
                 <h2 className="text-sm font-semibold text-[var(--text-primary)]">本周结构化复盘</h2>
                 <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                  支持 Markdown，生成周报时会自动并入。
+                  支持 Markdown 与 <code>Ctrl+V</code> 粘贴截图，生成周报时自动并入。
                 </p>
               </div>
               <div className="flex items-center rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px]">
@@ -697,25 +799,52 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
               </div>
             </div>
 
+            {retroUploadError && (
+              <div
+                role="alert"
+                className="mb-3 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+              >
+                {retroUploadError}
+              </div>
+            )}
+
             {retroPreview ? (
               <div className="space-y-4">
                 <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-3.5">
                   <div className="mb-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                     本周亮点与成果
                   </div>
-                  <MarkdownView content={retro.highlights} emptyText="尚未填写" />
+                  <MarkdownView
+                    content={retro.highlights}
+                    attachments={data.attachments}
+                    resolveBlob={onResolveBlob}
+                    onPreviewAttachment={onPreviewAttachment}
+                    emptyText="尚未填写"
+                  />
                 </div>
                 <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-3.5">
                   <div className="mb-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
                     遇到卡点与反思
                   </div>
-                  <MarkdownView content={retro.blockers} emptyText="尚未填写" />
+                  <MarkdownView
+                    content={retro.blockers}
+                    attachments={data.attachments}
+                    resolveBlob={onResolveBlob}
+                    onPreviewAttachment={onPreviewAttachment}
+                    emptyText="尚未填写"
+                  />
                 </div>
                 <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-3.5">
                   <div className="mb-1.5 text-xs font-semibold text-blue-700 dark:text-blue-400">
                     下周核心重点
                   </div>
-                  <MarkdownView content={retro.nextWeekFocus} emptyText="尚未填写" />
+                  <MarkdownView
+                    content={retro.nextWeekFocus}
+                    attachments={data.attachments}
+                    resolveBlob={onResolveBlob}
+                    onPreviewAttachment={onPreviewAttachment}
+                    emptyText="尚未填写"
+                  />
                 </div>
               </div>
             ) : (
@@ -732,7 +861,8 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                     rows={4}
                     value={retro.highlights}
                     onChange={(e) => onSaveRetro(weekStart, { highlights: e.target.value })}
-                    placeholder="- 本周最有价值的输出是什么？&#10;- 哪些进展超出了预期？"
+                    onPaste={(e) => void handleRetroPaste('highlights', e)}
+                    placeholder="- 本周最有价值的输出是什么？&#10;- 哪些进展超出了预期？（可直接 Ctrl+V 贴图）"
                     className="w-full resize-y rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-3 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:bg-[var(--bg-surface)] focus:outline-none"
                   />
                 </div>
@@ -749,6 +879,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                     rows={3}
                     value={retro.blockers}
                     onChange={(e) => onSaveRetro(weekStart, { blockers: e.target.value })}
+                    onPaste={(e) => void handleRetroPaste('blockers', e)}
                     placeholder="- 哪些事项耗时过长或被打断？下周如何规避？"
                     className="w-full resize-y rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-3 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:bg-[var(--bg-surface)] focus:outline-none"
                   />
@@ -766,6 +897,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                     rows={3}
                     value={retro.nextWeekFocus}
                     onChange={(e) => onSaveRetro(weekStart, { nextWeekFocus: e.target.value })}
+                    onPaste={(e) => void handleRetroPaste('nextWeekFocus', e)}
                     placeholder="- 下周最需要优先推进的 2–3 件事"
                     className="w-full resize-y rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-3 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:bg-[var(--bg-surface)] focus:outline-none"
                   />
@@ -793,7 +925,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                   Markdown 周报已生成
                 </h2>
                 <p className="text-xs text-[var(--text-muted)]">
-                  自动汇总本周工作日完成率、目标进度、已完成事项与复盘内容。
+                  自动汇总本周工作日完成率、目标进度、已完成事项与复盘内容（私密附件自动转为纯文字说明）。
                 </p>
               </div>
               <button

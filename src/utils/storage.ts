@@ -1,8 +1,12 @@
 import type { SyncConfig, WorkbenchData } from '../types'
 
 const DATA_KEY = 'workbench_data_v1'
-const SYNC_KEY = 'workbench_sync_config_v1'
+const SYNC_KEY = 'workbench_repo_sync_v2'
 const THEME_KEY = 'workbench_theme'
+
+export const DEFAULT_SYNC_OWNER = 'love1yday'
+export const DEFAULT_SYNC_REPO = 'workbench-data'
+export const DEFAULT_SYNC_BRANCH = 'main'
 
 export function createEmptyData(): WorkbenchData {
   return {
@@ -14,7 +18,9 @@ export function createEmptyData(): WorkbenchData {
     dailyNotes: {},
     weeklyRetros: {},
     recurringRules: [],
+    attachments: [],
     dismissedRolloverDates: [],
+    compressImages: false,
   }
 }
 
@@ -24,6 +30,7 @@ export function isDataEffectivelyEmpty(data: WorkbenchData): boolean {
     data.weeklyGoals.length === 0 &&
     data.projects.length === 0 &&
     data.recurringRules.length === 0 &&
+    data.attachments.length === 0 &&
     Object.values(data.dailyNotes).every((n) => !n.content.trim()) &&
     Object.values(data.weeklyRetros).every(
       (r) => !r.highlights.trim() && !r.blockers.trim() && !r.nextWeekFocus.trim(),
@@ -53,9 +60,13 @@ export function normalizeWorkbenchData(raw: unknown): WorkbenchData | null {
     recurringRules: Array.isArray(obj.recurringRules)
       ? (obj.recurringRules as WorkbenchData['recurringRules'])
       : [],
+    attachments: Array.isArray(obj.attachments)
+      ? (obj.attachments as WorkbenchData['attachments'])
+      : [],
     dismissedRolloverDates: Array.isArray(obj.dismissedRolloverDates)
       ? (obj.dismissedRolloverDates as string[])
       : [],
+    compressImages: Boolean(obj.compressImages),
   }
 }
 
@@ -78,24 +89,37 @@ export function saveLocalData(data: WorkbenchData): void {
   }
 }
 
+export function createDefaultSyncConfig(): SyncConfig {
+  return {
+    token: '',
+    owner: DEFAULT_SYNC_OWNER,
+    repo: DEFAULT_SYNC_REPO,
+    branch: DEFAULT_SYNC_BRANCH,
+    autoSync: true,
+  }
+}
+
 export function loadSyncConfig(): SyncConfig {
   try {
     const text = localStorage.getItem(SYNC_KEY)
-    if (!text) {
-      return { token: '', gistId: '', autoSync: true }
-    }
+    if (!text) return createDefaultSyncConfig()
     const parsed = JSON.parse(text) as Partial<SyncConfig>
     return {
       token: typeof parsed.token === 'string' ? parsed.token : '',
-      gistId: typeof parsed.gistId === 'string' ? parsed.gistId : '',
+      owner: typeof parsed.owner === 'string' && parsed.owner.trim() ? parsed.owner : DEFAULT_SYNC_OWNER,
+      repo: typeof parsed.repo === 'string' && parsed.repo.trim() ? parsed.repo : DEFAULT_SYNC_REPO,
+      branch:
+        typeof parsed.branch === 'string' && parsed.branch.trim()
+          ? parsed.branch
+          : DEFAULT_SYNC_BRANCH,
       autoSync: parsed.autoSync !== false,
       githubLogin: parsed.githubLogin,
       lastSyncedAt: parsed.lastSyncedAt,
-      lastRemoteUpdatedAt: parsed.lastRemoteUpdatedAt,
+      lastRemoteDataSha: parsed.lastRemoteDataSha,
       lastSyncedDataUpdatedAt: parsed.lastSyncedDataUpdatedAt,
     }
   } catch {
-    return { token: '', gistId: '', autoSync: true }
+    return createDefaultSyncConfig()
   }
 }
 

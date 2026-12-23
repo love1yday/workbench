@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   Calendar,
@@ -11,6 +11,9 @@ import {
   Eye,
   FileText,
   Flame,
+  ImagePlus,
+  Loader2,
+  Paperclip,
   PenLine,
   Plus,
   Repeat,
@@ -20,7 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { Priority, TodoItem, WorkbenchData } from '../types'
+import type { AttachmentItem, Priority, TodoItem, WorkbenchData } from '../types'
 import { computeGoalProgress } from '../utils/analytics'
 import { PRIORITY_META, PROJECT_COLORS } from '../utils/colors'
 import {
@@ -32,6 +35,7 @@ import {
   getWeekStart,
   isWeekend,
 } from '../utils/dates'
+import { AttachmentSection } from './AttachmentSection'
 import { MarkdownView } from './MarkdownView'
 
 interface TodayViewProps {
@@ -60,6 +64,25 @@ interface TodayViewProps {
   onSaveDailyNote: (date: string, content: string) => void
   onLoadSample: () => void
   onMaterializeRecurring: (dateStr: string) => void
+  onUploadFile: (
+    file: File,
+    opts?: {
+      date?: string
+      projectId?: string
+      attachToTodoId?: string
+    },
+  ) => Promise<AttachmentItem>
+  onAddExternalLink: (input: {
+    name: string
+    url: string
+    date?: string
+    projectId?: string
+    attachToTodoId?: string
+  }) => AttachmentItem | null
+  onLinkAttachmentToTodo: (todoId: string, attachmentId: string) => void
+  onUnlinkAttachmentFromTodo: (todoId: string, attachmentId: string) => void
+  onPreviewAttachment: (attachment: AttachmentItem) => void
+  onResolveBlob: (attachment: AttachmentItem) => Promise<Blob>
 }
 
 const PRIORITY_RANK: Record<Priority, number> = { high: 0, medium: 1, low: 2 }
@@ -83,6 +106,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onSaveDailyNote,
   onLoadSample,
   onMaterializeRecurring,
+  onUploadFile,
+  onAddExternalLink,
+  onLinkAttachmentToTodo,
+  onUnlinkAttachmentFromTodo,
+  onPreviewAttachment,
+  onResolveBlob,
 }) => {
   const today = getTodayStr()
   const isToday = selectedDate === today
@@ -104,8 +133,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [selectedRolloverIds, setSelectedRolloverIds] = useState<Record<string, boolean>>({})
 
   const [notePreview, setNotePreview] = useState(false)
+  const [noteUploading, setNoteUploading] = useState(false)
+  const [noteUploadErr, setNoteUploadErr] = useState<string | null>(null)
+  const noteFileInputRef = useRef<HTMLInputElement>(null)
+  const noteTextareaRef = useRef<HTMLTextAreaElement>(null)
 
-  // Materialize matching recurring rules whenever date changes
   useEffect(() => {
     onMaterializeRecurring(selectedDate)
   }, [selectedDate, onMaterializeRecurring])
@@ -160,7 +192,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const doneDayCount = dayTodos.filter((t) => t.status === 'done').length
   const dayRate = totalDayCount === 0 ? 0 : Math.round((doneDayCount / totalDayCount) * 100)
 
-  // Gentle rollover candidates (shown on Today when previous workday / weekend has unfinished todos)
   const rolloverCandidates = useMemo(() => {
     if (!isToday) return []
     if (data.dismissedRolloverDates.includes(today)) return []
@@ -171,6 +202,64 @@ export const TodayView: React.FC<TodayViewProps> = ({
   }, [isToday, data.dismissedRolloverDates, data.todos, today])
 
   const dailyNoteContent = data.dailyNotes[selectedDate]?.content || ''
+
+  const insertAttachmentIntoNote = async (files: File[]) => {
+    if (files.length === 0) return
+    setNoteUploadErr(null)
+    setNoteUploading(true)
+    try {
+      const snippets: string[] = []
+      for (const file of files) {
+        const namedFile =
+          file.name && file.name !== 'image.png'
+            ? file
+            : new File(
+                [file],
+                `截图-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.png`,
+                { type: file.type || 'image/png' },
+              )
+        const item = await onUploadFile(namedFile, { date: selectedDate })
+        if (item.category === 'image') {
+          snippets.push(`![${item.name}](wb-file://${item.id})`)
+        } else {
+          snippets.push(`[${item.name}](wb-file://${item.id})`)
+        }
+      }
+      const insertion = snippets.join('\n')
+      const el = noteTextareaRef.current
+      if (el && !notePreview) {
+        const start = el.selectionStart ?? dailyNoteContent.length
+        const end = el.selectionEnd ?? dailyNoteContent.length
+        const prefix = start > 0 && !dailyNoteContent.slice(0, start).endsWith('\n') ? '\n' : ''
+        const next =
+          dailyNoteContent.slice(0, start) + prefix + insertion + '\n' + dailyNoteContent.slice(end)
+        onSaveDailyNote(selectedDate, next)
+      } else {
+        const next = dailyNoteContent.trim()
+          ? `${dailyNoteContent.trimEnd()}\n\n${insertion}`
+          : insertion
+        onSaveDailyNote(selectedDate, next)
+      }
+    } catch (err) {
+      setNoteUploadErr(err instanceof Error ? err.message : '粘贴或插入文件失败')
+    } finally {
+      setNoteUploading(false)
+    }
+  }
+
+  const handleNotePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files: File[] = []
+    for (const item of Array.from(e.clipboardData.items || [])) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile()
+        if (f) files.push(f)
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault()
+      void insertAttachmentIntoNote(files)
+    }
+  }
 
   const handleQuickAdd = (e: React.FormEvent) => {
     e.preventDefault()
@@ -285,7 +374,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               工作台已就绪
             </div>
             <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-              所有数据默认保存在当前浏览器本地，支持随时配置 GitHub 私有 Gist 多端同步。你可以直接记录第一条待办，或先载入一组示例数据预览完整图表与周报功能。
+              数据与上传文件默认保存在当前浏览器本地，配置私有仓库（<code>workbench-data</code>）Token 后即可严格私密地多端同步。你可以直接记录第一条待办，或先加载示例数据体验完整功能。
             </p>
           </div>
           <button
@@ -313,9 +402,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 <span className="font-semibold text-[var(--text-primary)]">
                   上一工作日有 {rolloverCandidates.length} 项未完成待办
                 </span>
-                <span className="ml-1.5 text-[var(--text-secondary)]">
-                  是否移入今日继续处理？
-                </span>
+                <span className="ml-1.5 text-[var(--text-secondary)]">是否移入今日继续处理？</span>
               </div>
             </div>
 
@@ -399,7 +486,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left / Primary Column: Daily Todos */}
         <section className="space-y-4 lg:col-span-7 xl:col-span-8">
-          {/* Quick-Add Form */}
           <form
             onSubmit={handleQuickAdd}
             className="surface-card rounded-xl p-3.5 transition-colors focus-within:border-[var(--border-strong)]"
@@ -571,6 +657,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     goal={todo.weeklyGoalId ? goalMap.get(todo.weeklyGoalId) : undefined}
                     projects={data.projects}
                     weekGoals={weekGoals}
+                    allAttachments={data.attachments}
                     subtaskDraft={subtaskDrafts[todo.id] || ''}
                     onSubtaskDraftChange={(v) =>
                       setSubtaskDrafts((prev) => ({ ...prev, [todo.id]: v }))
@@ -585,6 +672,25 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     }}
                     onToggleSubtask={(sid) => onToggleSubtask(todo.id, sid)}
                     onDeleteSubtask={(sid) => onDeleteSubtask(todo.id, sid)}
+                    onUploadFile={(file) =>
+                      onUploadFile(file, {
+                        date: todo.date,
+                        projectId: todo.projectId,
+                        attachToTodoId: todo.id,
+                      })
+                    }
+                    onAddExternalLink={(name, url) =>
+                      onAddExternalLink({
+                        name,
+                        url,
+                        date: todo.date,
+                        projectId: todo.projectId,
+                        attachToTodoId: todo.id,
+                      })
+                    }
+                    onLinkExisting={(attId) => onLinkAttachmentToTodo(todo.id, attId)}
+                    onUnlink={(attId) => onUnlinkAttachmentFromTodo(todo.id, attId)}
+                    onPreviewAttachment={onPreviewAttachment}
                   />
                 ))}
               </ul>
@@ -626,6 +732,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       goal={todo.weeklyGoalId ? goalMap.get(todo.weeklyGoalId) : undefined}
                       projects={data.projects}
                       weekGoals={weekGoals}
+                      allAttachments={data.attachments}
                       subtaskDraft={subtaskDrafts[todo.id] || ''}
                       onSubtaskDraftChange={(v) =>
                         setSubtaskDrafts((prev) => ({ ...prev, [todo.id]: v }))
@@ -640,6 +747,25 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       }}
                       onToggleSubtask={(sid) => onToggleSubtask(todo.id, sid)}
                       onDeleteSubtask={(sid) => onDeleteSubtask(todo.id, sid)}
+                      onUploadFile={(file) =>
+                        onUploadFile(file, {
+                          date: todo.date,
+                          projectId: todo.projectId,
+                          attachToTodoId: todo.id,
+                        })
+                      }
+                      onAddExternalLink={(name, url) =>
+                        onAddExternalLink({
+                          name,
+                          url,
+                          date: todo.date,
+                          projectId: todo.projectId,
+                          attachToTodoId: todo.id,
+                        })
+                      }
+                      onLinkExisting={(attId) => onLinkAttachmentToTodo(todo.id, attId)}
+                      onUnlink={(attId) => onUnlinkAttachmentFromTodo(todo.id, attId)}
+                      onPreviewAttachment={onPreviewAttachment}
                     />
                   ))}
                 </ul>
@@ -733,60 +859,102 @@ export const TodayView: React.FC<TodayViewProps> = ({
             )}
           </div>
 
-          {/* Daily Markdown Scratchpad */}
+          {/* Daily Markdown Scratchpad with Ctrl+V Screenshot Paste */}
           <div className="surface-card rounded-xl p-4">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-[var(--text-primary)]">
                 <FileText className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 今日随手记
               </h2>
-              <div className="flex items-center rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
+                  id="btn-note-insert-file"
                   type="button"
-                  onClick={() => setNotePreview(false)}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                    !notePreview
-                      ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
-                      : 'text-[var(--text-muted)]'
-                  }`}
+                  disabled={noteUploading}
+                  onClick={() => noteFileInputRef.current?.click()}
+                  title="上传并插入图片或文档"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >
-                  <PenLine className="h-3 w-3" />
-                  编辑
+                  {noteUploading ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <ImagePlus className="h-3 w-3" />
+                  )}
+                  插入
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setNotePreview(true)}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                    notePreview
-                      ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
-                      : 'text-[var(--text-muted)]'
-                  }`}
-                >
-                  <Eye className="h-3 w-3" />
-                  预览
-                </button>
+                <input
+                  ref={noteFileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files) void insertAttachmentIntoNote(Array.from(e.target.files))
+                    e.target.value = ''
+                  }}
+                />
+
+                <div className="flex shrink-0 items-center rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setNotePreview(false)}
+                    className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 transition-colors ${
+                      !notePreview
+                        ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    <PenLine className="h-3 w-3" />
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNotePreview(true)}
+                    className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 transition-colors ${
+                      notePreview
+                        ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    <Eye className="h-3 w-3" />
+                    预览
+                  </button>
+                </div>
               </div>
             </div>
+
+            {noteUploadErr && (
+              <div
+                role="alert"
+                className="mb-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+              >
+                {noteUploadErr}
+              </div>
+            )}
 
             {notePreview ? (
               <div className="min-h-[180px] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-3">
                 <MarkdownView
                   content={dailyNoteContent}
-                  emptyText="今天还没有写随手记，切换到「编辑」记录会议纪要、灵感或踩坑备忘。"
+                  attachments={data.attachments}
+                  resolveBlob={onResolveBlob}
+                  onPreviewAttachment={onPreviewAttachment}
+                  emptyText="今天还没有写随手记，切换到「编辑」即可记录或直接 Ctrl+V 粘贴截图。"
                 />
               </div>
             ) : (
               <textarea
+                ref={noteTextareaRef}
                 id="textarea-daily-note"
                 value={dailyNoteContent}
                 onChange={(e) => onSaveDailyNote(selectedDate, e.target.value)}
+                onPaste={handleNotePaste}
                 rows={8}
-                placeholder="支持 Markdown（如 # 标题、- 列表、> 引用、**加粗**），记录今日会议要点或临时想法，自动保存…"
+                placeholder="支持 Markdown 与 Ctrl+V 直接粘贴截图上传，自动保存并同步到私有资料库…"
                 className="w-full resize-y rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 p-3 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:bg-[var(--bg-surface)] focus:outline-none"
               />
             )}
             <p className="mt-2 text-[11px] text-[var(--text-muted)]">
-              按日期自动归档，输入后即时保存。
+              支持 <code>Ctrl+V</code> 粘贴截图自动上传，切换到「预览」可内嵌查看。
             </p>
           </div>
         </aside>
@@ -803,6 +971,7 @@ interface TodoRowProps {
   goal?: WorkbenchData['weeklyGoals'][number]
   projects: WorkbenchData['projects']
   weekGoals: WorkbenchData['weeklyGoals']
+  allAttachments: AttachmentItem[]
   subtaskDraft: string
   onSubtaskDraftChange: (v: string) => void
   onToggleDone: () => void
@@ -812,6 +981,11 @@ interface TodoRowProps {
   onAddSubtask: (title: string) => void
   onToggleSubtask: (subtaskId: string) => void
   onDeleteSubtask: (subtaskId: string) => void
+  onUploadFile: (file: File) => Promise<AttachmentItem>
+  onAddExternalLink: (name: string, url: string) => void
+  onLinkExisting: (attachmentId: string) => void
+  onUnlink: (attachmentId: string) => void
+  onPreviewAttachment: (attachment: AttachmentItem) => void
 }
 
 const TodoRow: React.FC<TodoRowProps> = ({
@@ -822,6 +996,7 @@ const TodoRow: React.FC<TodoRowProps> = ({
   goal,
   projects,
   weekGoals,
+  allAttachments,
   subtaskDraft,
   onSubtaskDraftChange,
   onToggleDone,
@@ -831,11 +1006,16 @@ const TodoRow: React.FC<TodoRowProps> = ({
   onAddSubtask,
   onToggleSubtask,
   onDeleteSubtask,
+  onUploadFile,
+  onAddExternalLink,
+  onLinkExisting,
+  onUnlink,
+  onPreviewAttachment,
 }) => {
   const isDone = todo.status === 'done'
   const isFocusing = todo.status === 'in_progress'
   const subtasksDone = todo.subtasks.filter((s) => s.done).length
-  const hasDetails = Boolean(todo.notes.trim()) || todo.subtasks.length > 0
+  const attCount = (todo.attachmentIds || []).length
 
   return (
     <li
@@ -844,7 +1024,6 @@ const TodoRow: React.FC<TodoRowProps> = ({
       }`}
     >
       <div className="flex items-start gap-3 px-4 py-3">
-        {/* Single-click Done Toggle */}
         <button
           type="button"
           onClick={onToggleDone}
@@ -864,7 +1043,6 @@ const TodoRow: React.FC<TodoRowProps> = ({
           ) : null}
         </button>
 
-        {/* Title & Metadata */}
         <div className="min-w-0 flex-1">
           <div className="flex items-start justify-between gap-2">
             <button
@@ -879,7 +1057,6 @@ const TodoRow: React.FC<TodoRowProps> = ({
               {todo.title}
             </button>
 
-            {/* Row Quick Actions */}
             <div className="flex shrink-0 items-center gap-1">
               {!isDone && (
                 <button
@@ -900,7 +1077,7 @@ const TodoRow: React.FC<TodoRowProps> = ({
               <button
                 type="button"
                 onClick={onToggleExpand}
-                title="展开详情与子清单"
+                title="展开详情、子清单与附件"
                 className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                 aria-label="展开或收起待办详情"
               >
@@ -923,7 +1100,6 @@ const TodoRow: React.FC<TodoRowProps> = ({
             </div>
           </div>
 
-          {/* Compact Meta Strip */}
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
             <span
               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium ${PRIORITY_META[todo.priority].badge}`}
@@ -954,6 +1130,13 @@ const TodoRow: React.FC<TodoRowProps> = ({
               </span>
             )}
 
+            {attCount > 0 && (
+              <span className="inline-flex items-center gap-0.5 text-[var(--text-muted)] tabular-nums">
+                <Paperclip className="h-3 w-3" />
+                {attCount}
+              </span>
+            )}
+
             {todo.notes.trim() && !expanded && (
               <span className="text-[var(--text-muted)]">· 有备注</span>
             )}
@@ -980,8 +1163,7 @@ const TodoRow: React.FC<TodoRowProps> = ({
       {/* Expandable Details Drawer */}
       {expanded && (
         <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-4 py-3.5 pl-11">
-          <div className="space-y-3">
-            {/* Inline Title Edit */}
+          <div className="space-y-3.5">
             <input
               type="text"
               value={todo.title}
@@ -989,7 +1171,6 @@ const TodoRow: React.FC<TodoRowProps> = ({
               className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:border-blue-500 focus:outline-none"
             />
 
-            {/* Properties Grid */}
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <select
                 aria-label="修改优先级"
@@ -1039,7 +1220,6 @@ const TodoRow: React.FC<TodoRowProps> = ({
               />
             </div>
 
-            {/* Notes */}
             <div>
               <label className="mb-1 block text-[11px] font-medium text-[var(--text-muted)]">
                 备注
@@ -1053,10 +1233,11 @@ const TodoRow: React.FC<TodoRowProps> = ({
               />
             </div>
 
-            {/* Subtasks Checklist */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
-                <span>子清单 {todo.subtasks.length > 0 ? `(${subtasksDone}/${todo.subtasks.length})` : ''}</span>
+                <span>
+                  子清单 {todo.subtasks.length > 0 ? `(${subtasksDone}/${todo.subtasks.length})` : ''}
+                </span>
               </div>
 
               {todo.subtasks.length > 0 && (
@@ -1124,11 +1305,19 @@ const TodoRow: React.FC<TodoRowProps> = ({
               </div>
             </div>
 
-            {!hasDetails && (
-              <p className="text-[11px] text-[var(--text-muted)]">
-                折叠后主列表仅展示标题与关键标签，保持界面清爽。
-              </p>
-            )}
+            {/* Task Attachments */}
+            <div className="border-t border-[var(--border-hairline)] pt-3">
+              <AttachmentSection
+                label="任务附件与交付物"
+                attachedIds={todo.attachmentIds || []}
+                allAttachments={allAttachments}
+                onUploadFile={onUploadFile}
+                onAddExternalLink={onAddExternalLink}
+                onLinkExisting={onLinkExisting}
+                onUnlink={onUnlink}
+                onPreview={onPreviewAttachment}
+              />
+            </div>
           </div>
         </div>
       )}
