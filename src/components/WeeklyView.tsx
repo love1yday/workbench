@@ -37,6 +37,7 @@ import {
 } from '../utils/dates'
 import { AttachmentSection } from './AttachmentSection'
 import { MarkdownView } from './MarkdownView'
+import { MiniCalendarPicker } from './MiniCalendarPicker'
 
 interface WeeklyViewProps {
   data: WorkbenchData
@@ -304,6 +305,16 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
               <ChevronRight className="h-4 w-4" />
             </button>
           </div>
+
+          <MiniCalendarPicker
+            id="btn-week-picker"
+            mode="week"
+            value={weekStart}
+            triggerLabel={`第${iso.week}周 · 日历选周`}
+            onChange={onSelectWeekStart}
+            data={data}
+            ariaLabel="打开月度日历按周跳转"
+          />
 
           <button
             id="btn-generate-weekly-report"
@@ -764,18 +775,18 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
         {/* Right: Structured Weekly Retrospective */}
         <aside className="lg:col-span-5">
           <div className="surface-card rounded-xl p-5">
-            <div className="mb-4 flex items-center justify-between">
-              <div>
+            <div className="mb-4 flex items-start justify-between gap-2">
+              <div className="min-w-0">
                 <h2 className="text-sm font-semibold text-[var(--text-primary)]">本周结构化复盘</h2>
                 <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
                   支持 Markdown 与 <code>Ctrl+V</code> 粘贴截图，生成周报时自动并入。
                 </p>
               </div>
-              <div className="flex items-center rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+              <div className="flex shrink-0 items-center rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setRetroPreview(false)}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 ${
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 ${
                     !retroPreview
                       ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
                       : 'text-[var(--text-muted)]'
@@ -787,7 +798,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setRetroPreview(true)}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 ${
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 ${
                     retroPreview
                       ? 'bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] shadow-xs'
                       : 'text-[var(--text-muted)]'

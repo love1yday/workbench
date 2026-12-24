@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
-  Calendar,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -37,6 +36,7 @@ import {
 } from '../utils/dates'
 import { AttachmentSection } from './AttachmentSection'
 import { MarkdownView } from './MarkdownView'
+import { MiniCalendarPicker } from './MiniCalendarPicker'
 
 interface TodayViewProps {
   data: WorkbenchData
@@ -347,18 +347,16 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <ChevronRight className="h-4 w-4" />
           </button>
 
-          <label className="relative ml-1 flex cursor-pointer items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
-            <Calendar className="mr-1.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
-            <span className="tabular-nums">{selectedDate}</span>
-            <input
-              id="input-date-picker"
-              type="date"
+          <div className="ml-1">
+            <MiniCalendarPicker
+              id="btn-date-picker"
+              mode="day"
               value={selectedDate}
-              onChange={(e) => e.target.value && onSelectDate(e.target.value)}
-              className="absolute inset-0 cursor-pointer opacity-0"
-              aria-label="选择日期"
+              onChange={onSelectDate}
+              data={data}
+              ariaLabel="打开月度日历选择日期"
             />
-          </label>
+          </div>
         </div>
       </header>
 
@@ -650,6 +648,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 {activeTodos.map((todo) => (
                   <TodoRow
                     key={todo.id}
+                    data={data}
                     todo={todo}
                     expanded={expandedId === todo.id}
                     onToggleExpand={() => setExpandedId((id) => (id === todo.id ? null : todo.id))}
@@ -723,6 +722,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   {doneTodos.map((todo) => (
                     <TodoRow
                       key={todo.id}
+                      data={data}
                       todo={todo}
                       expanded={expandedId === todo.id}
                       onToggleExpand={() =>
@@ -964,6 +964,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
 }
 
 interface TodoRowProps {
+  data: WorkbenchData
   todo: TodoItem
   expanded: boolean
   onToggleExpand: () => void
@@ -989,6 +990,7 @@ interface TodoRowProps {
 }
 
 const TodoRow: React.FC<TodoRowProps> = ({
+  data,
   todo,
   expanded,
   onToggleExpand,
@@ -1211,12 +1213,14 @@ const TodoRow: React.FC<TodoRowProps> = ({
                 ))}
               </select>
 
-              <input
-                aria-label="调整待办日期"
-                type="date"
+              <MiniCalendarPicker
+                id={`btn-todo-date-${todo.id}`}
+                mode="day"
                 value={todo.date}
-                onChange={(e) => e.target.value && onUpdate({ date: e.target.value })}
-                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-secondary)] tabular-nums"
+                onChange={(nextDate) => onUpdate({ date: nextDate })}
+                data={data}
+                fullWidth
+                ariaLabel="调整待办日期"
               />
             </div>
 
