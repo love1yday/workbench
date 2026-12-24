@@ -1,4 +1,4 @@
-import type { WorkbenchData } from '../types'
+import type { DataCommitHistoryItem, WorkbenchData } from '../types'
 import {
   base64ToBlob,
   base64ToUtf8,
@@ -471,4 +471,66 @@ export async function deleteRepoAttachmentFile(
   if (!delRes.ok) {
     throw new Error(await parseErrorMessage(delRes, { owner, repo, resource: 'file' }))
   }
+}
+
+interface CommitListItemResponse {
+  sha?: string
+  commit?: {
+    message?: string
+    author?: { name?: string; date?: string }
+    committer?: { name?: string; date?: string }
+  }
+  author?: { login?: string } | null
+}
+
+export async function fetchRepoDataHistory(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string,
+  limit = 20,
+): Promise<DataCommitHistoryItem[]> {
+  const perPage = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.trunc(limit))) : 20
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?path=${encodeURIComponent(DATA_REPO_PATH)}&sha=${encodeURIComponent(branch)}&per_page=${perPage}`
+  const res = await fetch(url, {
+    headers: buildHeaders(token, ACCEPT_JSON, false),
+    cache: 'no-store',
+  })
+
+  if (res.status === 404 || res.status === 409) {
+    return []
+  }
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, { owner, repo, resource: 'repo' }))
+  }
+
+  const json = (await res.json()) as unknown
+  if (!Array.isArray(json)) return []
+
+  const items: DataCommitHistoryItem[] = []
+  for (const raw of json as CommitListItemResponse[]) {
+    if (typeof raw?.sha !== 'string' || !raw.sha) continue
+    const firstLine = (raw.commit?.message || '').split(/\r?\n/)[0]?.trim() || '数据同步'
+    items.push({
+      sha: raw.sha,
+      shortSha: raw.sha.slice(0, 7),
+      message: firstLine,
+      date: raw.commit?.committer?.date || raw.commit?.author?.date || '',
+      authorName: raw.commit?.author?.name || raw.author?.login || '',
+    })
+  }
+  return items
+}
+
+export async function fetchRepoDataAtRef(
+  token: string,
+  owner: string,
+  repo: string,
+  refSha: string,
+): Promise<{ data: WorkbenchData; sha: string }> {
+  const res = await fetchRepoWorkbenchData(token, owner, repo, refSha)
+  if (!res.exists) {
+    throw new Error('该历史版本中未找到工作台数据文件。')
+  }
+  return { data: res.data, sha: res.sha }
 }

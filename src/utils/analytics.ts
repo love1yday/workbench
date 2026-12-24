@@ -82,6 +82,7 @@ export function computeWeekWorkdayStats(todos: TodoItem[], weekStart: string): W
   let weekendDone = 0
 
   for (const t of todos) {
+    if (!t.date) continue
     if (workdaySet.has(t.date)) {
       workdayTotal++
       if (t.status === 'done') workdayDone++
@@ -164,6 +165,7 @@ export function computeWorkdayTrend(
 
   const byDate = new Map<string, { done: number; total: number }>()
   for (const t of todos) {
+    if (!t.date) continue
     const cur = byDate.get(t.date) || { done: 0, total: 0 }
     cur.total++
     if (t.status === 'done') cur.done++
@@ -241,6 +243,7 @@ export function computeHeatmapColumns(
 
   const byDate = new Map<string, { done: number; total: number }>()
   for (const t of todos) {
+    if (!t.date) continue
     const cur = byDate.get(t.date) || { done: 0, total: 0 }
     cur.total++
     if (t.status === 'done') cur.done++
@@ -291,7 +294,9 @@ export function computeProjectBreakdown(
   weekStart?: string,
 ): ProjectStat[] {
   const allowedDates = weekStart ? new Set(getWorkdaysOfWeek(weekStart)) : null
-  const filtered = allowedDates ? todos.filter((t) => allowedDates.has(t.date)) : todos
+  const filtered = allowedDates
+    ? todos.filter((t) => Boolean(t.date) && allowedDates.has(t.date))
+    : todos.filter((t) => Boolean(t.date))
 
   const projectMap = new Map(projects.map((p) => [p.id, p]))
   const buckets = new Map<string, { projectId: string | null; name: string; color: ProjectTag['color'] | 'slate'; total: number; done: number }>()
@@ -360,7 +365,7 @@ export function generateWeeklyMarkdownReport(data: WorkbenchData, weekStart: str
 
   lines.push('## 三、本周已完成事项')
   const doneTodos = data.todos
-    .filter((t) => weekDates.has(t.date) && t.status === 'done')
+    .filter((t) => Boolean(t.date) && weekDates.has(t.date) && t.status === 'done')
     .sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order)
 
   if (doneTodos.length === 0) {
@@ -389,7 +394,7 @@ export function generateWeeklyMarkdownReport(data: WorkbenchData, weekStart: str
   }
 
   const pendingTodos = data.todos
-    .filter((t) => weekDates.has(t.date) && t.status !== 'done')
+    .filter((t) => Boolean(t.date) && weekDates.has(t.date) && t.status !== 'done')
     .sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order)
 
   if (pendingTodos.length > 0) {

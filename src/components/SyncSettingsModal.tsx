@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -8,14 +9,18 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  History,
+  KeyRound,
+  Loader2,
   Lock,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react'
-import type { SyncConfig, SyncState, WorkbenchData } from '../types'
+import type { DataCommitHistoryItem, SyncConfig, SyncState, WorkbenchData } from '../types'
 import { formatRelativeTime } from '../utils/dates'
 import { DEFAULT_SYNC_OWNER, DEFAULT_SYNC_REPO, downloadJsonBackup } from '../utils/storage'
 
@@ -38,6 +43,29 @@ interface SyncSettingsModalProps {
   onImportJson: (jsonText: string) => boolean
   onLoadSample: () => void
   onClearAll: () => void
+  onUpdateToken?: (newToken: string) => Promise<{ ok: boolean; error?: string }>
+  onFetchCloudHistory?: (
+    limit?: number,
+  ) => Promise<{ ok: boolean; commits?: DataCommitHistoryItem[]; error?: string }>
+  onPreviewCloudCommit?: (
+    commitSha: string,
+  ) => Promise<{ ok: boolean; data?: WorkbenchData; error?: string }>
+  onRestoreFromCloudCommit?: (commitSha: string) => Promise<{ ok: boolean; error?: string }>
+}
+
+function formatCommitDateTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso || '未知时间'
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  const h = String(d.getHours()).padStart(2, '0')
+  const min = String(d.getMinutes()).padStart(2, '0')
+  return `${y}-${m}-${day} ${h}:${min}`
+}
+
+function countNonEmptyNotes(snapshot: WorkbenchData): number {
+  return Object.values(snapshot.dailyNotes).filter((n) => Boolean(n?.content?.trim())).length
 }
 
 export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
@@ -55,6 +83,10 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onImportJson,
   onLoadSample,
   onClearAll,
+  onUpdateToken,
+  onFetchCloudHistory,
+  onPreviewCloudCommit,
+  onRestoreFromCloudCommit,
 }) => {
   const [tokenInput, setTokenInput] = useState(syncConfig.token || '')
   const [ownerInput, setOwnerInput] = useState(syncConfig.owner || DEFAULT_SYNC_OWNER)
@@ -63,7 +95,38 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [showGuide, setShowGuide] = useState(!syncConfig.token)
   const [connecting, setConnecting] = useState(false)
   const [syncFeedback, setSyncFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
-  const [localFeedback, setLocalFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+  const [manualAction, setManualAction] = useState<{
+    kind: 'pull' | 'push'
+    done: boolean
+  } | null>(null)
+
+  // In-place token rotation state
+  const [showRotateToken, setShowRotateToken] = useState(false)
+  const [rotateTokenInput, setRotateTokenInput] = useState('')
+  const [showRotateTokenText, setShowRotateTokenText] = useState(false)
+  const [updatingToken, setUpdatingToken] = useState(false)
+  const [rotateTokenError, setRotateTokenError] = useState<string | null>(null)
+
+  // Cloud version history & rollback state
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyLoadedOnce, setHistoryLoadedOnce] = useState(false)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [commits, setCommits] = useState<DataCommitHistoryItem[]>([])
+  const [previewBySha, setPreviewBySha] = useState<Record<string, WorkbenchData>>({})
+  const [previewLoadingSha, setPreviewLoadingSha] = useState<string | null>(null)
+  const [previewErrorBySha, setPreviewErrorBySha] = useState<Record<string, string>>({})
+  const [expandedPreviewSha, setExpandedPreviewSha] = useState<string | null>(null)
+  const [confirmRestoreSha, setConfirmRestoreSha] = useState<string | null>(null)
+  const [restoringSha, setRestoringSha] = useState<string | null>(null)
+  const [historyFeedback, setHistoryFeedback] = useState<{
+    type: 'ok' | 'err'
+    text: string
+  } | null>(null)
+
+  const [localFeedback, setLocalFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null,
+  )
   const [confirmClear, setConfirmClear] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -90,9 +153,22 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   const isConnected = Boolean(syncConfig.token && syncConfig.owner && syncConfig.repo)
 
+  const effectiveSyncFeedback =
+    syncFeedback ??
+    (manualAction?.done && syncState === 'synced' && !syncError
+      ? {
+          type: 'ok' as const,
+          text:
+            manualAction.kind === 'pull'
+              ? '已从云端拉取最新数据'
+              : '已推送至云端私有仓库',
+        }
+      : null)
+
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault()
     setSyncFeedback(null)
+    setManualAction(null)
     setConnecting(true)
     try {
       const res = await onConnect(tokenInput, ownerInput, repoInput)
@@ -106,9 +182,169 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               : `已连接 ${res.fullName} 并同步本地数据与文件`
       setSyncFeedback({ type: 'ok', text: label })
     } catch (err) {
-      setSyncFeedback({ type: 'err', text: err instanceof Error ? err.message : '连接私有仓库失败' })
+      setSyncFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '连接私有仓库失败',
+      })
     } finally {
       setConnecting(false)
+    }
+  }
+
+  const handleManualPull = async () => {
+    setSyncFeedback(null)
+    setManualAction({ kind: 'pull', done: false })
+    try {
+      await onPull()
+      setManualAction((prev) => (prev?.kind === 'pull' ? { kind: 'pull', done: true } : prev))
+    } catch (err) {
+      setManualAction(null)
+      setSyncFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '拉取云端数据失败',
+      })
+    }
+  }
+
+  const handleManualPush = async () => {
+    setSyncFeedback(null)
+    setManualAction({ kind: 'push', done: false })
+    try {
+      await onPush()
+      setManualAction((prev) => (prev?.kind === 'push' ? { kind: 'push', done: true } : prev))
+    } catch (err) {
+      setManualAction(null)
+      setSyncFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '推送到云端失败',
+      })
+    }
+  }
+
+  const handleUpdateTokenSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!onUpdateToken || updatingToken) return
+    const clean = rotateTokenInput.trim()
+    if (!clean) {
+      setRotateTokenError('请输入新的 GitHub Fine-grained Personal Access Token')
+      return
+    }
+    setRotateTokenError(null)
+    setSyncFeedback(null)
+    setManualAction(null)
+    setUpdatingToken(true)
+    try {
+      const res = await onUpdateToken(clean)
+      if (res.ok) {
+        setRotateTokenInput('')
+        setShowRotateTokenText(false)
+        setShowRotateToken(false)
+        setSyncFeedback({ type: 'ok', text: 'GitHub Token 已验证并更新，仓库配置保持不变' })
+      } else {
+        setRotateTokenError(res.error || 'Token 验证失败，请检查权限后重试')
+      }
+    } catch (err) {
+      setRotateTokenError(err instanceof Error ? err.message : 'Token 验证失败')
+    } finally {
+      setUpdatingToken(false)
+    }
+  }
+
+  const loadCloudHistory = async () => {
+    if (!onFetchCloudHistory || historyLoading) return
+    setHistoryLoading(true)
+    setHistoryError(null)
+    setHistoryFeedback(null)
+    try {
+      const res = await onFetchCloudHistory(20)
+      if (res.ok) {
+        setCommits(res.commits || [])
+        setHistoryLoadedOnce(true)
+      } else {
+        setHistoryError(res.error || '获取云端历史提交记录失败')
+      }
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : '获取云端历史提交记录失败')
+    } finally {
+      setHistoryLoading(false)
+    }
+  }
+
+  const handleToggleHistory = () => {
+    const nextOpen = !historyOpen
+    setHistoryOpen(nextOpen)
+    if (nextOpen && !historyLoadedOnce && !historyLoading) {
+      void loadCloudHistory()
+    }
+  }
+
+  const handleToggleCommitPreview = async (commitSha: string) => {
+    if (!onPreviewCloudCommit) return
+    if (expandedPreviewSha === commitSha) {
+      setExpandedPreviewSha(null)
+      return
+    }
+    if (previewBySha[commitSha]) {
+      setExpandedPreviewSha(commitSha)
+      return
+    }
+    if (previewLoadingSha) return
+
+    setPreviewLoadingSha(commitSha)
+    setPreviewErrorBySha((prev) => {
+      if (!(commitSha in prev)) return prev
+      const next = { ...prev }
+      delete next[commitSha]
+      return next
+    })
+    try {
+      const res = await onPreviewCloudCommit(commitSha)
+      if (res.ok && res.data) {
+        const snapshot = res.data
+        setPreviewBySha((prev) => ({ ...prev, [commitSha]: snapshot }))
+        setExpandedPreviewSha(commitSha)
+      } else {
+        setPreviewErrorBySha((prev) => ({
+          ...prev,
+          [commitSha]: res.error || '加载该版本快照失败',
+        }))
+      }
+    } catch (err) {
+      setPreviewErrorBySha((prev) => ({
+        ...prev,
+        [commitSha]: err instanceof Error ? err.message : '加载该版本快照失败',
+      }))
+    } finally {
+      setPreviewLoadingSha(null)
+    }
+  }
+
+  const handleConfirmRestore = async (commit: DataCommitHistoryItem) => {
+    if (!onRestoreFromCloudCommit || restoringSha) return
+    setRestoringSha(commit.sha)
+    setHistoryFeedback(null)
+    setManualAction(null)
+    try {
+      const res = await onRestoreFromCloudCommit(commit.sha)
+      if (res.ok) {
+        setConfirmRestoreSha(null)
+        setHistoryFeedback({
+          type: 'ok',
+          text: `已回溯至云端版本 ${commit.shortSha}，并已自动暂停云端自动同步；核对无误后可点击「立即推送」，也可通过撤销提示恢复回溯前状态。`,
+        })
+      } else {
+        setHistoryFeedback({
+          type: 'err',
+          text: res.error || '回溯云端版本失败，请稍后重试',
+        })
+      }
+    } catch (err) {
+      setHistoryFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '回溯云端版本失败',
+      })
+    } finally {
+      setRestoringSha(null)
     }
   }
 
@@ -122,12 +358,20 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       const ok = onImportJson(text)
       setLocalFeedback(
         ok
-          ? { type: 'ok', text: `已成功从 ${file.name} 导入工作台数据` }
+          ? {
+              type: 'ok',
+              text: isConnected
+                ? `已成功从 ${file.name} 导入工作台数据，并已暂停云端自动同步（确认无误后再手动推送）`
+                : `已成功从 ${file.name} 导入工作台数据`,
+            }
           : { type: 'err', text: '文件格式无效，请选择本工作台导出的 JSON 备份文件' },
       )
     }
     reader.onerror = () => {
-      setLocalFeedback({ type: 'err', text: `读取文件「${file.name}」失败，请检查文件权限后重试` })
+      setLocalFeedback({
+        type: 'err',
+        text: `读取文件「${file.name}」失败，请检查文件权限后重试`,
+      })
     }
     reader.readAsText(file)
     e.target.value = ''
@@ -192,96 +436,400 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
             </div>
 
             {isConnected ? (
-              <div className="surface-subtle space-y-3 rounded-xl p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-                      <span>私有仓库：</span>
-                      <code className="font-mono font-medium text-[var(--text-primary)]">
-                        {syncConfig.owner}/{syncConfig.repo}
-                      </code>
-                      <a
-                        href={`https://github.com/${encodeURIComponent(syncConfig.owner)}/${encodeURIComponent(syncConfig.repo)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-0.5 text-blue-600 hover:underline dark:text-blue-400"
+              <div className="space-y-3">
+                <div className="surface-subtle space-y-3 rounded-xl p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                        <span>私有仓库：</span>
+                        <code className="font-mono font-medium text-[var(--text-primary)]">
+                          {syncConfig.owner}/{syncConfig.repo}
+                        </code>
+                        <a
+                          href={`https://github.com/${encodeURIComponent(syncConfig.owner)}/${encodeURIComponent(syncConfig.repo)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-0.5 text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          打开
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </div>
+                      <div className="text-[var(--text-muted)]">
+                        认证账号：@{syncConfig.githubLogin || syncConfig.owner} · 上次同步：
+                        {formatRelativeTime(syncConfig.lastSyncedAt)}
+                      </div>
+                      {pendingFileCount > 0 && (
+                        <div className="text-amber-600 dark:text-amber-400">
+                          尚有 {pendingFileCount} 个本地暂存文件待上传，点击「立即推送」将自动同步。
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        id="btn-sync-pull"
+                        type="button"
+                        disabled={syncState === 'syncing'}
+                        onClick={() => void handleManualPull()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                       >
-                        打开
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${syncState === 'syncing' ? 'animate-spin' : ''}`}
+                        />
+                        拉取云端
+                      </button>
+                      <button
+                        id="btn-sync-push"
+                        type="button"
+                        disabled={syncState === 'syncing'}
+                        onClick={() => void handleManualPush()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
+                      >
+                        立即推送
+                      </button>
                     </div>
-                    <div className="text-[var(--text-muted)]">
-                      认证账号：@{syncConfig.githubLogin || syncConfig.owner} · 上次同步：
-                      {formatRelativeTime(syncConfig.lastSyncedAt)}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                      <input
+                        id="checkbox-auto-sync"
+                        type="checkbox"
+                        checked={syncConfig.autoSync}
+                        onChange={(e) => onToggleAutoSync(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-blue-600"
+                      />
+                      自动防抖同步（停顿 2.5 秒自动推送，切回自动检查更新）
+                    </label>
+
+                    <div className="flex items-center gap-3">
+                      {onUpdateToken && (
+                        <button
+                          id="btn-toggle-rotate-token"
+                          type="button"
+                          onClick={() => {
+                            setShowRotateToken((v) => !v)
+                            setRotateTokenError(null)
+                          }}
+                          className="inline-flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          更换 Token
+                        </button>
+                      )}
+
+                      <button
+                        id="btn-disconnect-repo"
+                        type="button"
+                        onClick={() => {
+                          onDisconnect()
+                          setTokenInput('')
+                          setOwnerInput(DEFAULT_SYNC_OWNER)
+                          setRepoInput(DEFAULT_SYNC_REPO)
+                          setShowToken(false)
+                          setShowGuide(true)
+                          setShowRotateToken(false)
+                          setRotateTokenInput('')
+                          setRotateTokenError(null)
+                          setManualAction(null)
+                          setHistoryOpen(false)
+                          setHistoryLoadedOnce(false)
+                          setCommits([])
+                          setPreviewBySha({})
+                          setExpandedPreviewSha(null)
+                          setConfirmRestoreSha(null)
+                          setHistoryFeedback(null)
+                          setSyncFeedback({ type: 'ok', text: '已断开私有仓库同步并清除本地 Token' })
+                        }}
+                        className="inline-flex items-center gap-1 text-xs text-rose-600 hover:underline dark:text-rose-400"
+                      >
+                        <CloudOff className="h-3.5 w-3.5" />
+                        断开并清除 Token
+                      </button>
                     </div>
-                    {pendingFileCount > 0 && (
-                      <div className="text-amber-600 dark:text-amber-400">
-                        尚有 {pendingFileCount} 个本地暂存文件待上传，点击「立即推送」将自动同步。
+                  </div>
+
+                  {/* In-Place Token Rotation Form */}
+                  {showRotateToken && onUpdateToken && (
+                    <form
+                      onSubmit={handleUpdateTokenSubmit}
+                      className="space-y-2 border-t border-[var(--border-hairline)] pt-3"
+                    >
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        Token 过期或轮换时可在此直接更新，无需断开当前仓库配置：
+                      </div>
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <div className="relative flex-1">
+                          <input
+                            id="input-rotate-github-token"
+                            type={showRotateTokenText ? 'text' : 'password'}
+                            value={rotateTokenInput}
+                            onChange={(e) => {
+                              setRotateTokenInput(e.target.value)
+                              if (rotateTokenError) setRotateTokenError(null)
+                            }}
+                            placeholder="粘贴新的 github_pat_..."
+                            autoComplete="off"
+                            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1.5 pr-8 pl-3 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRotateTokenText((v) => !v)}
+                            className="absolute top-1/2 right-2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            aria-label={showRotateTokenText ? '隐藏新 Token' : '显示新 Token'}
+                          >
+                            {showRotateTokenText ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            id="btn-submit-rotate-token"
+                            type="submit"
+                            disabled={updatingToken || !rotateTokenInput.trim()}
+                            className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                          >
+                            {updatingToken ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" />
+                            )}
+                            {updatingToken ? '验证中…' : '验证并更新'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowRotateToken(false)
+                              setRotateTokenInput('')
+                              setRotateTokenError(null)
+                            }}
+                            className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                      {rotateTokenError && (
+                        <div
+                          role="alert"
+                          className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+                        >
+                          {rotateTokenError}
+                        </div>
+                      )}
+                    </form>
+                  )}
+                </div>
+
+                {/* Cloud Version History & One-Click Rollback */}
+                {onFetchCloudHistory && (
+                  <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+                    <div className="flex items-center justify-between px-4 py-2.5">
+                      <button
+                        id="btn-toggle-cloud-history"
+                        type="button"
+                        onClick={handleToggleHistory}
+                        className="flex flex-1 items-center gap-2 text-left text-xs font-medium text-[var(--text-primary)] hover:text-blue-600 dark:hover:text-blue-400"
+                      >
+                        <History className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        <span>云端版本历史与回溯</span>
+                        {historyOpen ? (
+                          <ChevronUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        )}
+                      </button>
+
+                      {historyOpen && (
+                        <button
+                          type="button"
+                          disabled={historyLoading}
+                          onClick={() => void loadCloudHistory()}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${historyLoading ? 'animate-spin' : ''}`}
+                          />
+                          刷新
+                        </button>
+                      )}
+                    </div>
+
+                    {historyOpen && (
+                      <div className="space-y-2.5 border-t border-[var(--border-hairline)] p-3.5">
+                        {historyFeedback && (
+                          <div
+                            role="alert"
+                            className={`rounded-lg border px-3 py-2 text-xs ${
+                              historyFeedback.type === 'ok'
+                                ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            {historyFeedback.text}
+                          </div>
+                        )}
+
+                        {historyLoading ? (
+                          <div className="flex items-center justify-center gap-2 py-6 text-xs text-[var(--text-muted)]">
+                            <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
+                            正在读取私有仓库历史版本…
+                          </div>
+                        ) : historyError ? (
+                          <div
+                            role="alert"
+                            className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+                          >
+                            <span>{historyError}</span>
+                            <button
+                              type="button"
+                              onClick={() => void loadCloudHistory()}
+                              className="shrink-0 font-medium underline"
+                            >
+                              重试
+                            </button>
+                          </div>
+                        ) : commits.length === 0 ? (
+                          <div className="py-5 text-center text-xs text-[var(--text-muted)]">
+                            云端仓库暂无历史提交记录。
+                          </div>
+                        ) : (
+                          <ul className="max-h-64 space-y-2 overflow-y-auto pr-0.5">
+                            {commits.map((commit) => {
+                              const snapshot = previewBySha[commit.sha]
+                              const isPreviewOpen =
+                                expandedPreviewSha === commit.sha && Boolean(snapshot)
+                              const isLoadingPreview = previewLoadingSha === commit.sha
+                              const previewErr = previewErrorBySha[commit.sha]
+                              const isConfirmingRestore = confirmRestoreSha === commit.sha
+                              const isRestoringThis = restoringSha === commit.sha
+
+                              return (
+                                <li
+                                  key={commit.sha}
+                                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-2.5 text-xs"
+                                >
+                                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-blue-600 ring-1 ring-[var(--border-hairline)] dark:text-blue-400">
+                                          {commit.shortSha}
+                                        </code>
+                                        <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                                          {formatCommitDateTime(commit.date)}
+                                        </span>
+                                      </div>
+                                      <div className="truncate text-xs text-[var(--text-primary)]">
+                                        {commit.message || 'sync workbench data'}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                      {onPreviewCloudCommit && (
+                                        <button
+                                          type="button"
+                                          disabled={isLoadingPreview}
+                                          onClick={() => void handleToggleCommitPreview(commit.sha)}
+                                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                                        >
+                                          {isLoadingPreview ? (
+                                            <Loader2 className="h-3 w-3 animate-spin" />
+                                          ) : (
+                                            <Eye className="h-3 w-3" />
+                                          )}
+                                          {isPreviewOpen ? '收起摘要' : '查看摘要'}
+                                        </button>
+                                      )}
+
+                                      {onRestoreFromCloudCommit && !isConfirmingRestore && (
+                                        <button
+                                          type="button"
+                                          disabled={Boolean(restoringSha)}
+                                          onClick={() => setConfirmRestoreSha(commit.sha)}
+                                          className="inline-flex items-center gap-1 rounded-md border border-blue-500/30 bg-blue-500/10 px-2 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-500/15 disabled:opacity-50 dark:text-blue-300"
+                                        >
+                                          <RotateCcw className="h-3 w-3" />
+                                          回溯到此版本
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {previewErr && (
+                                    <div
+                                      role="alert"
+                                      className="mt-2 rounded-md border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+                                    >
+                                      {previewErr}
+                                    </div>
+                                  )}
+
+                                  {isPreviewOpen && snapshot && (
+                                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-[11px]">
+                                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--text-secondary)] tabular-nums">
+                                        <span>待办：{snapshot.todos.length}</span>
+                                        <span>周目标：{snapshot.weeklyGoals.length}</span>
+                                        <span>随手记：{countNonEmptyNotes(snapshot)}</span>
+                                        <span>附件：{snapshot.attachments.length}</span>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => downloadJsonBackup(snapshot)}
+                                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                                      >
+                                        <Download className="h-3 w-3" />
+                                        下载此版本 JSON
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {isConfirmingRestore && (
+                                    <div
+                                      role="alert"
+                                      className="mt-2 space-y-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-200"
+                                    >
+                                      <div className="flex items-start gap-1.5">
+                                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                        <span>
+                                          回溯到 <code>{commit.shortSha}</code> 后将自动暂停云端自动同步，以便你核对无误后再手动推送；当前本地数据也会自动存入「撤销」记录，可随时一键恢复。
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center justify-end gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={isRestoringThis}
+                                          onClick={() => setConfirmRestoreSha(null)}
+                                          className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                                        >
+                                          取消
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isRestoringThis}
+                                          onClick={() => void handleConfirmRestore(commit)}
+                                          className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                                        >
+                                          {isRestoringThis && (
+                                            <Loader2 className="h-3 w-3 animate-spin" />
+                                          )}
+                                          {isRestoringThis ? '正在回溯…' : '确认回溯'}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </li>
+                              )
+                            })}
+                          </ul>
+                        )}
                       </div>
                     )}
                   </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      id="btn-sync-pull"
-                      type="button"
-                      disabled={syncState === 'syncing'}
-                      onClick={() => {
-                        setSyncFeedback(null)
-                        void onPull()
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${syncState === 'syncing' ? 'animate-spin' : ''}`}
-                      />
-                      拉取云端
-                    </button>
-                    <button
-                      id="btn-sync-push"
-                      type="button"
-                      disabled={syncState === 'syncing'}
-                      onClick={() => {
-                        setSyncFeedback(null)
-                        void onPush()
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
-                    >
-                      立即推送
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-3">
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
-                    <input
-                      id="checkbox-auto-sync"
-                      type="checkbox"
-                      checked={syncConfig.autoSync}
-                      onChange={(e) => onToggleAutoSync(e.target.checked)}
-                      className="h-3.5 w-3.5 rounded accent-blue-600"
-                    />
-                    自动防抖同步（停顿 2.5 秒自动推送，切回自动检查更新）
-                  </label>
-
-                  <button
-                    id="btn-disconnect-repo"
-                    type="button"
-                    onClick={() => {
-                      onDisconnect()
-                      setTokenInput('')
-                      setOwnerInput(DEFAULT_SYNC_OWNER)
-                      setRepoInput(DEFAULT_SYNC_REPO)
-                      setShowToken(false)
-                      setShowGuide(true)
-                      setSyncFeedback({ type: 'ok', text: '已断开私有仓库同步并清除本地 Token' })
-                    }}
-                    className="inline-flex items-center gap-1 text-xs text-rose-600 hover:underline dark:text-rose-400"
-                  >
-                    <CloudOff className="h-3.5 w-3.5" />
-                    断开并清除 Token
-                  </button>
-                </div>
+                )}
               </div>
             ) : (
               <form onSubmit={handleConnect} className="space-y-3">
@@ -422,16 +970,16 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               </div>
             )}
 
-            {syncFeedback && !syncError && (
+            {effectiveSyncFeedback && !syncError && (
               <div
                 role="alert"
                 className={`rounded-lg border px-3 py-2 text-xs ${
-                  syncFeedback.type === 'ok'
+                  effectiveSyncFeedback.type === 'ok'
                     ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                     : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                 }`}
               >
-                {syncFeedback.text}
+                {effectiveSyncFeedback.text}
               </div>
             )}
           </section>
@@ -440,11 +988,14 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
           {/* Local Backup & Dataset Controls */}
           <section className="space-y-3">
-            <div>
+            <div className="space-y-1">
               <h3 className="text-sm font-semibold text-[var(--text-primary)]">本地备份与数据操作</h3>
+              <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                JSON 导出仅含结构化数据与附件元信息（不含未同步的本地实体文件）；导入 JSON 时会自动暂停云端自动同步，确认无误后再手动推送。
+              </p>
               {isConnected && (
-                <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                  提示：已连接云端仓库时，「加载演示示例数据」或「清空全部本地数据」均会自动暂停云端自动同步，不会覆盖或删除云端私有仓库数据。
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  提示：已连接云端仓库时，「加载演示示例数据」或「清空全部本地数据」同样会自动暂停云端自动同步，不会覆盖或删除云端私有仓库数据。
                 </p>
               )}
             </div>

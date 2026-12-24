@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react'
-import { Pause, Play, Plus, Repeat, SkipForward, Trash2 } from 'lucide-react'
-import type { Priority, RecurrenceFrequency, WorkbenchData } from '../types'
+import { Pause, Pencil, Play, Plus, Repeat, RotateCcw, SkipForward, Trash2 } from 'lucide-react'
+import type { Priority, RecurrenceFrequency, RecurringRule, WorkbenchData } from '../types'
 import { PRIORITY_META, PROJECT_COLORS } from '../utils/colors'
 import {
   describeRuleFrequency,
@@ -8,6 +8,13 @@ import {
   getTodayStr,
   getWeekdayShort,
 } from '../utils/dates'
+
+type RecurringRulePatch = Partial<
+  Pick<
+    RecurringRule,
+    'title' | 'priority' | 'projectId' | 'notes' | 'frequency' | 'weekdays' | 'monthDay'
+  >
+>
 
 interface RecurringViewProps {
   data: WorkbenchData
@@ -21,10 +28,31 @@ interface RecurringViewProps {
     weekdays?: number[]
     monthDay?: number
   }) => void
+  onUpdateRule?: (id: string, patch: RecurringRulePatch) => void
   onTogglePause: (id: string) => void
   onSkipDate: (ruleId: string, dateStr: string) => void
+  onUnskipDate?: (id: string, dateStr: string) => void
   onDeleteRule: (id: string) => void
 }
+
+interface RuleEditDraft {
+  id: string
+  title: string
+  priority: Priority
+  projectId: string
+  notes: string
+  frequency: RecurrenceFrequency
+  weekdays: number[]
+  monthDayMode: 'day' | 'last'
+  monthDayDraft: string
+}
+
+const FREQUENCY_OPTIONS: Array<{ id: RecurrenceFrequency; label: string }> = [
+  { id: 'daily', label: '每天' },
+  { id: 'workdays', label: '每个工作日（周一至周五）' },
+  { id: 'weekly', label: '每周指定星期几' },
+  { id: 'monthly', label: '每月指定日期' },
+]
 
 function parseClampedMonthDay(raw: string): number {
   const parsed = Number.parseInt(raw.trim(), 10)
@@ -36,8 +64,10 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
   data,
   today: todayProp,
   onAddRule,
+  onUpdateRule,
   onTogglePause,
   onSkipDate,
+  onUnskipDate,
   onDeleteRule,
 }) => {
   const today = todayProp || getTodayStr()
@@ -50,13 +80,20 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
   const [monthDayMode, setMonthDayMode] = useState<'day' | 'last'>('day')
   const [monthDayDraft, setMonthDayDraft] = useState<string>('1')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [editDraft, setEditDraft] = useState<RuleEditDraft | null>(null)
 
   const projectMap = useMemo(
     () => new Map(data.projects.map((p) => [p.id, p])),
     [data.projects],
   )
 
-  const effectiveProjectId = projectId && projectMap.has(projectId) ? projectId : ''
+  const activeProjects = useMemo(
+    () => data.projects.filter((p) => !p.archived),
+    [data.projects],
+  )
+
+  const effectiveProjectId =
+    projectId && activeProjects.some((p) => p.id === projectId) ? projectId : ''
 
   const doneTodayRuleIds = useMemo(() => {
     const set = new Set<string>()
@@ -72,6 +109,67 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
     setWeekdays((prev) =>
       prev.includes(isoDay) ? prev.filter((d) => d !== isoDay) : [...prev, isoDay].sort(),
     )
+  }
+
+  const startEditRule = (rule: RecurringRule) => {
+    const rawMonthDay =
+      typeof rule.monthDay === 'number' && Number.isFinite(rule.monthDay)
+        ? Math.trunc(rule.monthDay)
+        : 1
+    const isLastDay = rule.frequency === 'monthly' && rawMonthDay <= 0
+    setConfirmDeleteId(null)
+    setEditDraft({
+      id: rule.id,
+      title: rule.title,
+      priority: rule.priority,
+      projectId: rule.projectId || '',
+      notes: rule.notes || '',
+      frequency: rule.frequency,
+      weekdays:
+        rule.weekdays && rule.weekdays.length > 0
+          ? [...rule.weekdays].sort((a, b) => a - b)
+          : [1],
+      monthDayMode: isLastDay ? 'last' : 'day',
+      monthDayDraft: isLastDay ? '1' : String(Math.max(1, Math.min(31, rawMonthDay || 1))),
+    })
+  }
+
+  const toggleEditWeekday = (isoDay: number) => {
+    setEditDraft((prev) => {
+      if (!prev) return null
+      const next = prev.weekdays.includes(isoDay)
+        ? prev.weekdays.filter((d) => d !== isoDay)
+        : [...prev.weekdays, isoDay].sort((a, b) => a - b)
+      return { ...prev, weekdays: next }
+    })
+  }
+
+  const saveEditRule = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!editDraft || !onUpdateRule) return
+    const cleanTitle = editDraft.title.trim()
+    if (!cleanTitle) return
+    if (editDraft.frequency === 'weekly' && editDraft.weekdays.length === 0) return
+
+    const safeMonthDay = parseClampedMonthDay(editDraft.monthDayDraft)
+    const validProjectId =
+      editDraft.projectId && projectMap.has(editDraft.projectId) ? editDraft.projectId : undefined
+
+    onUpdateRule(editDraft.id, {
+      title: cleanTitle,
+      priority: editDraft.priority,
+      projectId: validProjectId,
+      notes: editDraft.notes,
+      frequency: editDraft.frequency,
+      weekdays: editDraft.frequency === 'weekly' ? editDraft.weekdays : undefined,
+      monthDay:
+        editDraft.frequency === 'monthly'
+          ? editDraft.monthDayMode === 'last'
+            ? 0
+            : safeMonthDay
+          : undefined,
+    })
+    setEditDraft(null)
   }
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -145,7 +243,7 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
             className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-secondary)] sm:col-span-3"
           >
             <option value="">无项目标签</option>
-            {data.projects.map((p) => (
+            {activeProjects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
               </option>
@@ -155,14 +253,7 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
 
         {/* Frequency Selector */}
         <div className="flex flex-wrap items-center gap-2">
-          {(
-            [
-              { id: 'daily', label: '每天' },
-              { id: 'workdays', label: '每个工作日（周一至周五）' },
-              { id: 'weekly', label: '每周指定星期几' },
-              { id: 'monthly', label: '每月指定日期' },
-            ] as Array<{ id: RecurrenceFrequency; label: string }>
-          ).map((opt) => (
+          {FREQUENCY_OPTIONS.map((opt) => (
             <button
               key={opt.id}
               type="button"
@@ -281,6 +372,223 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
               const matchesToday = doesRuleMatchDate(rule, today)
               const skippedToday = rule.skippedDates.includes(today)
               const doneToday = doneTodayRuleIds.has(rule.id)
+              const isEditing = editDraft?.id === rule.id
+
+              if (isEditing && editDraft) {
+                const archivedAssignedProject =
+                  proj && proj.archived ? proj : undefined
+
+                return (
+                  <li key={rule.id} className="bg-[var(--bg-subtle)]/35 px-4 py-4">
+                    <form
+                      onSubmit={saveEditRule}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                        if (e.key === 'Escape') {
+                          e.preventDefault()
+                          setEditDraft(null)
+                        }
+                      }}
+                      className="space-y-3"
+                    >
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                        <input
+                          type="text"
+                          autoFocus
+                          aria-label="编辑重复任务标题"
+                          value={editDraft.title}
+                          onChange={(e) =>
+                            setEditDraft((prev) => (prev ? { ...prev, title: e.target.value } : null))
+                          }
+                          placeholder="重复任务标题"
+                          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none sm:col-span-6"
+                        />
+
+                        <select
+                          aria-label="编辑重复优先级"
+                          value={editDraft.priority}
+                          onChange={(e) =>
+                            setEditDraft((prev) =>
+                              prev ? { ...prev, priority: e.target.value as Priority } : null,
+                            )
+                          }
+                          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] sm:col-span-3"
+                        >
+                          <option value="high">高优 (P1)</option>
+                          <option value="medium">中优 (P2)</option>
+                          <option value="low">低优 (P3)</option>
+                        </select>
+
+                        <select
+                          aria-label="编辑重复项目标签"
+                          value={editDraft.projectId}
+                          onChange={(e) =>
+                            setEditDraft((prev) =>
+                              prev ? { ...prev, projectId: e.target.value } : null,
+                            )
+                          }
+                          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] sm:col-span-3"
+                        >
+                          <option value="">无项目标签</option>
+                          {activeProjects.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                          {archivedAssignedProject && (
+                            <option
+                              key={archivedAssignedProject.id}
+                              value={archivedAssignedProject.id}
+                            >
+                              {archivedAssignedProject.name}（已归档）
+                            </option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {FREQUENCY_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setEditDraft((prev) =>
+                                prev ? { ...prev, frequency: opt.id } : null,
+                              )
+                            }
+                            className={`rounded-lg border px-2.5 py-1 text-xs transition-colors ${
+                              editDraft.frequency === opt.id
+                                ? 'border-blue-500/40 bg-blue-500/10 font-medium text-blue-700 dark:text-blue-300'
+                                : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {editDraft.frequency === 'weekly' && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="mr-1 text-xs text-[var(--text-muted)]">选择星期：</span>
+                          {[1, 2, 3, 4, 5, 6, 7].map((day) => {
+                            const active = editDraft.weekdays.includes(day)
+                            return (
+                              <button
+                                key={day}
+                                type="button"
+                                onClick={() => toggleEditWeekday(day)}
+                                className={`h-7 w-7 rounded-lg border text-xs font-medium transition-colors ${
+                                  active
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                                }`}
+                              >
+                                {getWeekdayShort(day)}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+
+                      {editDraft.frequency === 'monthly' && (
+                        <div className="flex flex-wrap items-center gap-3 text-xs">
+                          <label className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                            <input
+                              type="radio"
+                              name={`editMonthDayMode-${rule.id}`}
+                              checked={editDraft.monthDayMode === 'day'}
+                              onChange={() =>
+                                setEditDraft((prev) =>
+                                  prev ? { ...prev, monthDayMode: 'day' } : null,
+                                )
+                              }
+                              className="accent-blue-600"
+                            />
+                            每月第
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]*"
+                              aria-label="编辑每月第几日"
+                              value={editDraft.monthDayDraft}
+                              disabled={editDraft.monthDayMode !== 'day'}
+                              onChange={(e) => {
+                                const digitsOnly = e.target.value.replace(/[^\d]/g, '').slice(0, 2)
+                                setEditDraft((prev) =>
+                                  prev ? { ...prev, monthDayDraft: digitsOnly } : null,
+                                )
+                              }}
+                              onBlur={() =>
+                                setEditDraft((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        monthDayDraft: String(
+                                          parseClampedMonthDay(prev.monthDayDraft),
+                                        ),
+                                      }
+                                    : null,
+                                )
+                              }
+                              className="w-16 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-center text-xs text-[var(--text-primary)] tabular-nums disabled:opacity-50"
+                            />
+                            日
+                          </label>
+
+                          <label className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                            <input
+                              type="radio"
+                              name={`editMonthDayMode-${rule.id}`}
+                              checked={editDraft.monthDayMode === 'last'}
+                              onChange={() =>
+                                setEditDraft((prev) =>
+                                  prev ? { ...prev, monthDayMode: 'last' } : null,
+                                )
+                              }
+                              className="accent-blue-600"
+                            />
+                            每月最后一天
+                          </label>
+                        </div>
+                      )}
+
+                      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                        <input
+                          type="text"
+                          aria-label="编辑默认备注"
+                          value={editDraft.notes}
+                          onChange={(e) =>
+                            setEditDraft((prev) =>
+                              prev ? { ...prev, notes: e.target.value } : null,
+                            )
+                          }
+                          placeholder="可选默认备注（生成每日实例时自动带入）"
+                          className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none"
+                        />
+                        <div className="flex shrink-0 items-center justify-end gap-1.5">
+                          <button
+                            type="submit"
+                            disabled={
+                              !editDraft.title.trim() ||
+                              (editDraft.frequency === 'weekly' && editDraft.weekdays.length === 0)
+                            }
+                            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+                          >
+                            保存
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditDraft(null)}
+                            className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  </li>
+                )
+              }
 
               return (
                 <li
@@ -306,8 +614,18 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
                         </span>
                       )}
                       {!doneToday && skippedToday && (
-                        <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
-                          今日已跳过
+                        <span className="inline-flex items-center gap-1 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                          <span>今日已跳过</span>
+                          {onUnskipDate && (
+                            <button
+                              type="button"
+                              onClick={() => onUnskipDate(rule.id, today)}
+                              className="inline-flex items-center gap-0.5 rounded px-1 font-medium text-amber-800 underline decoration-amber-500/50 underline-offset-2 transition-colors hover:bg-amber-500/15 dark:text-amber-200"
+                            >
+                              <RotateCcw className="h-2.5 w-2.5" />
+                              恢复今日
+                            </button>
+                          )}
                         </span>
                       )}
                     </div>
@@ -324,17 +642,21 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
                       </span>
                       {proj && projColor && (
                         <span
-                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${projColor.badge}`}
+                          title={proj.archived ? '该项目已归档' : undefined}
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${projColor.badge} ${
+                            proj.archived ? 'opacity-75' : ''
+                          }`}
                         >
                           <span className={`h-1.5 w-1.5 rounded-full ${projColor.dot}`} />
                           {proj.name}
+                          {proj.archived ? '（已归档）' : ''}
                         </span>
                       )}
                       {rule.notes && <span className="truncate">· {rule.notes}</span>}
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1.5 pl-5 sm:pl-0">
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-5 sm:pl-0">
                     {matchesToday && !skippedToday && !doneToday && (
                       <button
                         type="button"
@@ -343,6 +665,17 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
                       >
                         <SkipForward className="h-3.5 w-3.5" />
                         跳过今日
+                      </button>
+                    )}
+
+                    {onUpdateRule && (
+                      <button
+                        type="button"
+                        onClick={() => startEditRule(rule)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        编辑
                       </button>
                     )}
 

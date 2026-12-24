@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  File as FileIcon,
   FileArchive,
   FileCode2,
   FileSpreadsheet,
@@ -427,7 +428,9 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             ? FileCode2
             : attachment.category === 'archive'
               ? FileArchive
-              : Link2
+              : attachment.category === 'link'
+                ? Link2
+                : FileIcon
 
   return (
     <div
@@ -474,7 +477,13 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 {attachment.kind === 'file' && (
                   <span className="inline-flex items-center gap-1 text-[10px]">
                     <Lock className="h-2.5 w-2.5" />
-                    {attachment.syncStatus === 'synced' ? '私有仓库已同步' : '本地暂存'}
+                    {attachment.syncStatus === 'synced'
+                      ? '私有仓库已同步'
+                      : attachment.syncStatus === 'uploading'
+                        ? '上传中'
+                        : attachment.syncStatus === 'error'
+                          ? '上传失败（本地暂存）'
+                          : '本地暂存'}
                   </span>
                 )}
               </div>

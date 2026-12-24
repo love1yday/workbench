@@ -51,13 +51,14 @@ export interface ProjectTag {
   id: string
   name: string
   color: ProjectColorKey
+  archived?: boolean
 }
 
 export type ProjectColorKey = 'blue' | 'emerald' | 'amber' | 'rose' | 'teal' | 'slate'
 
 export interface TodoItem {
   id: string
-  date: string // YYYY-MM-DD
+  date: string // YYYY-MM-DD, or '' for unscheduled Inbox
   title: string
   status: TaskStatus
   priority: Priority
@@ -169,3 +170,19 @@ export interface SyncConflict {
   remoteDataSha: string
   pendingConfig?: SyncConfig
 }
+
+export interface DataCommitHistoryItem {
+  sha: string
+  shortSha: string
+  message: string
+  date: string
+  authorName: string
+}
+
+export interface UndoNotice {
+  id: number
+  message: string
+  canUndo: boolean
+}
+
+export type ConflictResolution = 'use_remote' | 'use_local' | 'merge'

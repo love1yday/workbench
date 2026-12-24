@@ -78,6 +78,35 @@ export function getRolloverSourceDates(dateStr: string): string[] {
   return [addDays(dateStr, -1)]
 }
 
+/** Returns the next Mon–Fri workday strictly after `dateStr` */
+export function getNextWorkday(dateStr: string): string {
+  const base = isValidDateStr(dateStr) ? dateStr : getTodayStr()
+  const wd = getWeekdayISO(base)
+  if (wd === 5) return addDays(base, 3)
+  if (wd === 6) return addDays(base, 2)
+  return addDays(base, 1)
+}
+
+/** Integer calendar days between valid `dateStr` and `todayStr` (> 0 if overdue, else 0) */
+export function getOverdueDays(dateStr: string, todayStr: string): number {
+  if (!isValidDateStr(dateStr) || !isValidDateStr(todayStr)) return 0
+  if (dateStr >= todayStr) return 0
+  const [y1, m1, d1] = dateStr.split('-').map(Number)
+  const [y2, m2, d2] = todayStr.split('-').map(Number)
+  const utc1 = Date.UTC(y1, m1 - 1, d1)
+  const utc2 = Date.UTC(y2, m2 - 1, d2)
+  return Math.max(0, Math.round((utc2 - utc1) / 86_400_000))
+}
+
+export function getRolloverSourceLabel(dateStr: string): string {
+  if (!isValidDateStr(dateStr)) return '昨日'
+  const wd = getWeekdayISO(dateStr)
+  if (wd === 1) return '上个工作日及周末'
+  if (wd === 7) return '周六'
+  if (wd === 6) return '周五'
+  return '昨日'
+}
+
 export function formatChineseDate(dateStr: string): string {
   const d = parseDateStr(dateStr)
   return `${d.getMonth() + 1}月${d.getDate()}日 · ${getWeekdayLabel(dateStr)}`

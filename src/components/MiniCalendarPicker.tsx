@@ -11,17 +11,18 @@ import {
   getTodayStr,
   getWeekdayISO,
   getWeekStart,
+  isValidDateStr,
   isWorkday,
   parseDateStr,
 } from '../utils/dates'
 
 interface MiniCalendarPickerProps {
   id?: string
-  value: string // YYYY-MM-DD (in 'week' mode, Monday weekStart YYYY-MM-DD)
+  value: string // YYYY-MM-DD (in 'week' mode, Monday weekStart YYYY-MM-DD; may be '' in 'todo' mode)
   onChange: (dateStr: string) => void
   data: WorkbenchData
   today?: string
-  mode?: 'day' | 'week'
+  mode?: 'day' | 'week' | 'todo'
   triggerLabel?: string
   fullWidth?: boolean
   ariaLabel?: string
@@ -81,14 +82,16 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
 }) => {
   const today = todayProp || getTodayStr()
   const thisWeekStart = getWeekStart(today)
+  const hasValidValue = isValidDateStr(value)
+  const anchorDate = hasValidValue ? value : today
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
 
   const [open, setOpen] = useState(false)
   const [pickerView, setPickerView] = useState<'days' | 'months'>('days')
-  const [viewYear, setViewYear] = useState(() => parseDateStr(value).getFullYear())
-  const [viewMonth, setViewMonth] = useState(() => parseDateStr(value).getMonth())
+  const [viewYear, setViewYear] = useState(() => parseDateStr(anchorDate).getFullYear())
+  const [viewMonth, setViewMonth] = useState(() => parseDateStr(anchorDate).getMonth())
   const [hoveredDate, setHoveredDate] = useState<string | null>(null)
   const [layout, setLayout] = useState<AnchorLayout>({ isMobile: false, left: 0, top: 0 })
 
@@ -138,7 +141,7 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
       setOpen(false)
       return
     }
-    const parsed = parseDateStr(value)
+    const parsed = parseDateStr(hasValidValue ? value : today)
     setViewYear(parsed.getFullYear())
     setViewMonth(parsed.getMonth())
     setPickerView('days')
@@ -190,16 +193,18 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
     }
   }, [open, computeLayout])
 
-  // Precompute per-day todo & note indicators
+  // Precompute per-day todo & note indicators (skipping unscheduled Inbox items)
   const daySummaryMap = useMemo(() => {
     const map = new Map<string, DaySummary>()
     for (const t of data.todos) {
+      if (!t.date || !isValidDateStr(t.date)) continue
       const cur = map.get(t.date) || { total: 0, done: 0, hasNote: false }
       cur.total++
       if (t.status === 'done') cur.done++
       map.set(t.date, cur)
     }
     for (const [dateStr, note] of Object.entries(data.dailyNotes)) {
+      if (!dateStr || !isValidDateStr(dateStr)) continue
       if (note.content && note.content.trim()) {
         const cur = map.get(dateStr) || { total: 0, done: 0, hasNote: false }
         cur.hasNote = true
@@ -375,14 +380,17 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
 
   const hoveredWeekStart = hoveredDate && mode === 'week' ? getWeekStart(hoveredDate) : null
   const todayDateObj = parseDateStr(today)
-  const selectedDateObj = parseDateStr(value)
+  const selectedDateObj = hasValidValue ? parseDateStr(value) : null
+  const isCompactTrigger = mode === 'todo'
 
   const calendarCard = (
     <div
       ref={popoverRef}
       role="dialog"
       aria-modal={layout.isMobile ? 'true' : undefined}
-      aria-label={mode === 'week' ? '按周跳转日历' : '按日跳转日历'}
+      aria-label={
+        mode === 'week' ? '按周跳转日历' : mode === 'todo' ? '选择任务排期日历' : '按日跳转日历'
+      }
       onClick={(e) => e.stopPropagation()}
       className="surface-card z-50 max-h-[85dvh] overflow-y-auto rounded-xl p-3.5 shadow-2xl"
       style={
@@ -436,8 +444,11 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
       {pickerView === 'months' ? (
         <div className="grid grid-cols-3 gap-1.5 py-2">
           {MONTH_LABELS.map((mLabel, mIdx) => {
-            const isSelectedMonth =
-              selectedDateObj.getFullYear() === viewYear && selectedDateObj.getMonth() === mIdx
+            const isSelectedMonth = Boolean(
+              selectedDateObj &&
+                selectedDateObj.getFullYear() === viewYear &&
+                selectedDateObj.getMonth() === mIdx,
+            )
             const isCurrentMonth =
               todayDateObj.getFullYear() === viewYear && todayDateObj.getMonth() === mIdx
             return (
@@ -485,7 +496,7 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
             onMouseLeave={() => setHoveredDate(null)}
           >
             {weekRows.map((row) => {
-              const isWeekSelected = mode === 'week' && row.weekStart === value
+              const isWeekSelected = mode === 'week' && hasValidValue && row.weekStart === value
               const isWeekHovered = mode === 'week' && hoveredWeekStart === row.weekStart
 
               return (
@@ -502,7 +513,7 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
                   }`}
                 >
                   {row.days.map((cell) => {
-                    const isSelectedDay = mode === 'day' && cell.date === value
+                    const isSelectedDay = mode !== 'week' && hasValidValue && cell.date === value
                     const isTodayCell = cell.date === today
 
                     const cellColors = isSelectedDay
@@ -588,20 +599,28 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
         aria-label={ariaLabel}
         aria-expanded={open}
         onClick={handleToggleOpen}
-        className={`inline-flex items-center gap-1.5 rounded-lg border bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs transition-colors hover:bg-[var(--bg-hover)] ${
-          fullWidth ? 'w-full justify-between' : ''
-        } ${
+        className={`inline-flex items-center border bg-[var(--bg-surface)] transition-colors hover:bg-[var(--bg-hover)] ${
+          isCompactTrigger
+            ? 'gap-1 rounded-md px-2 py-1 text-[11px]'
+            : 'gap-1.5 rounded-lg px-2.5 py-1.5 text-xs'
+        } ${fullWidth ? 'w-full justify-between' : ''} ${
           open
             ? 'border-blue-500 text-[var(--text-primary)] ring-2 ring-blue-500/15'
             : 'border-[var(--border-hairline)] text-[var(--text-secondary)]'
         }`}
       >
-        <span className="inline-flex items-center gap-1.5 truncate">
-          <Calendar className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-          <span className="truncate tabular-nums">{triggerLabel ?? value}</span>
+        <span
+          className={`inline-flex items-center truncate ${isCompactTrigger ? 'gap-1' : 'gap-1.5'}`}
+        >
+          <Calendar
+            className={`${isCompactTrigger ? 'h-3 w-3' : 'h-3.5 w-3.5'} shrink-0 text-[var(--text-muted)]`}
+          />
+          <span className="truncate tabular-nums">
+            {triggerLabel ?? (hasValidValue ? value : '选日期')}
+          </span>
         </span>
         <ChevronDown
-          className={`h-3 w-3 shrink-0 text-[var(--text-muted)] transition-transform ${
+          className={`${isCompactTrigger ? 'h-2.5 w-2.5' : 'h-3 w-3'} shrink-0 text-[var(--text-muted)] transition-transform ${
             open ? 'rotate-180' : ''
           }`}
         />

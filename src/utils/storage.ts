@@ -135,7 +135,11 @@ export function normalizeWorkbenchData(raw: unknown): WorkbenchData | null {
       const color = VALID_COLORS.has(item.color as ProjectColorKey)
         ? (item.color as ProjectColorKey)
         : 'blue'
-      projects.push({ id, name, color })
+      const proj: ProjectTag = { id, name, color }
+      if (item.archived === true) {
+        proj.archived = true
+      }
+      projects.push(proj)
     }
   }
 
@@ -168,7 +172,7 @@ export function normalizeWorkbenchData(raw: unknown): WorkbenchData | null {
     const order = typeof item.order === 'number' && Number.isFinite(item.order) ? item.order : i
     const todo: TodoItem = {
       id,
-      date: asDateStr(item.date, today),
+      date: item.date === '' ? '' : asDateStr(item.date, today),
       title,
       status,
       priority,

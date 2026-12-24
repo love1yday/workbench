@@ -1,20 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   AttachmentItem,
+  ConflictResolution,
+  DataCommitHistoryItem,
   GoalProgressMode,
   PendingRepoDelete,
   Priority,
   ProjectColorKey,
   RecurrenceFrequency,
+  RecurringRule,
   SyncConfig,
   SyncConflict,
   SyncState,
   TaskStatus,
   TodoItem,
+  UndoNotice,
   WeeklyGoal,
   WorkbenchData,
 } from '../types'
-import { doesRuleMatchDate, getTodayStr } from '../utils/dates'
+import { mergeWorkbenchData } from '../utils/conflictMerge'
+import { addDays, doesRuleMatchDate, getTodayStr } from '../utils/dates'
 import {
   clearAllCachedFiles,
   deleteCachedFile,
@@ -33,6 +38,8 @@ import {
 import {
   deleteRepoAttachmentFile,
   downloadRepoAttachmentBlob,
+  fetchRepoDataAtRef,
+  fetchRepoDataHistory,
   fetchRepoWorkbenchData,
   pushRepoWorkbenchData,
   RepoConflictError,
@@ -55,6 +62,8 @@ import {
 
 const AUTO_PUSH_DELAY_MS = 2500
 const FOCUS_CHECK_COOLDOWN_MS = 20000
+const UNDO_STACK_LIMIT = 5
+const UNDO_NOTICE_DURATION_MS = 5500
 const EPOCH_ISO = new Date(0).toISOString()
 const STORAGE_QUOTA_ERROR_MSG =
   '浏览器本地存储空间已满或受限（localStorage 写入失败），最新修改可能无法持久保存，请及时导出 JSON 备份或启用私有仓库同步。'
@@ -63,6 +72,17 @@ interface QueuedPushOptions {
   forceOverwrite: boolean
   includeErroredFiles: boolean
   expectedRemoteSha?: string
+}
+
+interface UndoEntry {
+  data: WorkbenchData
+  label: string
+}
+
+function shortLabel(text: string, max = 16): string {
+  const clean = text.trim()
+  if (clean.length <= max) return clean
+  return `${clean.slice(0, max)}…`
 }
 
 /** Compare actual business data ignoring top-level updatedAt & pendingRepoDeletes so timestamp-only diffs never cause false conflicts. */
@@ -104,6 +124,7 @@ export function useWorkbench() {
   const [syncError, setSyncError] = useState<string | null>(null)
   const [storageError, setStorageError] = useState<string | null>(null)
   const [conflict, setConflict] = useState<SyncConflict | null>(null)
+  const [undoNotice, setUndoNotice] = useState<UndoNotice | null>(null)
   const [initialSyncDone, setInitialSyncDone] = useState<boolean>(() => {
     const cfg = loadSyncConfig()
     return !(cfg.token && cfg.owner && cfg.repo && cfg.autoSync)
@@ -111,10 +132,13 @@ export function useWorkbench() {
 
   const dataRef = useRef(data)
   const syncConfigRef = useRef(syncConfig)
+  const syncStateRef = useRef(syncState)
   const conflictRef = useRef(conflict)
   const initialSyncDoneRef = useRef(initialSyncDone)
 
   const isSyncingRef = useRef(false)
+  const lastSyncErrorRef = useRef<string | null>(null)
+  const lastSyncOutcomeRef = useRef<'synced' | 'conflict' | 'error' | null>(null)
   const pendingPushAfterSyncRef = useRef<QueuedPushOptions | null>(null)
   const pendingMaterializeDateRef = useRef<string | null>(null)
   const lastFocusCheckRef = useRef(0)
@@ -123,6 +147,9 @@ export function useWorkbench() {
   const inFlightDownloadsRef = useRef<Map<string, Promise<Blob>>>(new Map())
   const skipNextAutoPushRef = useRef(false)
   const connectionEpochRef = useRef(0)
+  const undoStackRef = useRef<UndoEntry[]>([])
+  const noticeIdRef = useRef(0)
+  const noticeTimerRef = useRef<number | null>(null)
 
   const isStillConnected = useCallback(
     (expected: Pick<SyncConfig, 'token' | 'owner' | 'repo' | 'branch'>, expectedEpoch: number) => {
@@ -166,6 +193,10 @@ export function useWorkbench() {
     conflictRef.current = conflict
   }, [conflict])
 
+  useEffect(() => {
+    syncStateRef.current = syncState
+  }, [syncState])
+
   const commitSyncConfig = useCallback((updater: (prev: SyncConfig) => SyncConfig) => {
     const next = updater(syncConfigRef.current)
     syncConfigRef.current = next
@@ -194,6 +225,70 @@ export function useWorkbench() {
     },
     [persistLocalData],
   )
+
+  const clearNoticeTimer = useCallback(() => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current)
+      noticeTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      clearNoticeTimer()
+    }
+  }, [clearNoticeTimer])
+
+  const displayNotice = useCallback(
+    (message: string, canUndo: boolean) => {
+      clearNoticeTimer()
+      noticeIdRef.current += 1
+      const id = noticeIdRef.current
+      setUndoNotice({ id, message, canUndo })
+      noticeTimerRef.current = window.setTimeout(() => {
+        noticeTimerRef.current = null
+        setUndoNotice((prev) => (prev?.id === id ? null : prev))
+      }, UNDO_NOTICE_DURATION_MS)
+    },
+    [clearNoticeTimer],
+  )
+
+  const showNotice = useCallback(
+    (message: string) => {
+      displayNotice(message, false)
+    },
+    [displayNotice],
+  )
+
+  const dismissUndoNotice = useCallback(() => {
+    clearNoticeTimer()
+    setUndoNotice(null)
+  }, [clearNoticeTimer])
+
+  const pushUndoSnapshot = useCallback(
+    (snapshot: WorkbenchData, label: string) => {
+      const stack = undoStackRef.current
+      stack.push({ data: snapshot, label })
+      if (stack.length > UNDO_STACK_LIMIT) {
+        stack.shift()
+      }
+      displayNotice(label, true)
+    },
+    [displayNotice],
+  )
+
+  const undoLastAction = useCallback(() => {
+    const entry = undoStackRef.current.pop()
+    if (!entry) {
+      dismissUndoNotice()
+      return
+    }
+    replaceDataSync({
+      ...entry.data,
+      updatedAt: new Date().toISOString(),
+    })
+    displayNotice(`已撤销：${entry.label}`, false)
+  }, [dismissUndoNotice, displayNotice, replaceDataSync])
 
   const mutateData = useCallback(
     (updater: (prev: WorkbenchData) => WorkbenchData) => {
@@ -489,6 +584,8 @@ export function useWorkbench() {
       const startEpoch = connectionEpochRef.current
       clearPendingPush()
       isSyncingRef.current = true
+      lastSyncErrorRef.current = null
+      lastSyncOutcomeRef.current = null
       setSyncState('syncing')
       setSyncError(null)
 
@@ -558,6 +655,7 @@ export function useWorkbench() {
                   lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
                 }))
                 clearPendingPush()
+                lastSyncOutcomeRef.current = 'synced'
                 setSyncState('synced')
                 return
               }
@@ -578,6 +676,7 @@ export function useWorkbench() {
                 }
                 conflictRef.current = c
                 setConflict(c)
+                lastSyncOutcomeRef.current = 'conflict'
                 setSyncState('conflict')
                 return
               }
@@ -595,6 +694,7 @@ export function useWorkbench() {
                     lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
                   }))
                   clearPendingPush()
+                  lastSyncOutcomeRef.current = 'synced'
                   setSyncState('synced')
                   return
                 }
@@ -607,6 +707,7 @@ export function useWorkbench() {
                 }
                 conflictRef.current = c
                 setConflict(c)
+                lastSyncOutcomeRef.current = 'conflict'
                 setSyncState('conflict')
                 return
               }
@@ -651,6 +752,7 @@ export function useWorkbench() {
               }
             } else {
               clearPendingPush()
+              lastSyncOutcomeRef.current = 'synced'
               setSyncState('synced')
             }
           })
@@ -690,6 +792,7 @@ export function useWorkbench() {
                   lastSyncedDataUpdatedAt: latest.data.updatedAt,
                 }))
                 clearPendingPush()
+                lastSyncOutcomeRef.current = 'synced'
                 setSyncState('synced')
                 return
               }
@@ -701,6 +804,7 @@ export function useWorkbench() {
               }
               conflictRef.current = c
               setConflict(c)
+              lastSyncOutcomeRef.current = 'conflict'
               setSyncState('conflict')
               return
             }
@@ -709,7 +813,10 @@ export function useWorkbench() {
           }
         }
         if (!isStillConnected(cfg, startEpoch)) return
-        setSyncError(err instanceof Error ? err.message : '推送到私有仓库失败')
+        const errMsg = err instanceof Error ? err.message : '推送到私有仓库失败'
+        lastSyncErrorRef.current = errMsg
+        lastSyncOutcomeRef.current = 'error'
+        setSyncError(errMsg)
         setSyncState('error')
       } finally {
         isSyncingRef.current = false
@@ -736,6 +843,8 @@ export function useWorkbench() {
 
       const startEpoch = connectionEpochRef.current
       isSyncingRef.current = true
+      lastSyncErrorRef.current = null
+      lastSyncOutcomeRef.current = null
       if (!silentIfNoChange) {
         setSyncState('syncing')
       }
@@ -782,6 +891,7 @@ export function useWorkbench() {
               clearPendingPush()
             }
             if (!isStillConnected(activeCfg, startEpoch)) return
+            lastSyncOutcomeRef.current = 'synced'
             setSyncState('synced')
             return
           }
@@ -807,6 +917,7 @@ export function useWorkbench() {
               lastRemoteDataSha: remoteRes.sha,
               lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
             }))
+            lastSyncOutcomeRef.current = 'synced'
             setSyncState('synced')
             return
           }
@@ -827,6 +938,7 @@ export function useWorkbench() {
             }
             conflictRef.current = c
             setConflict(c)
+            lastSyncOutcomeRef.current = 'conflict'
             setSyncState('conflict')
             return
           }
@@ -844,6 +956,7 @@ export function useWorkbench() {
                 lastRemoteDataSha: remoteRes.sha,
                 lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
               }))
+              lastSyncOutcomeRef.current = 'synced'
               setSyncState('synced')
               return
             }
@@ -855,6 +968,7 @@ export function useWorkbench() {
             }
             conflictRef.current = c
             setConflict(c)
+            lastSyncOutcomeRef.current = 'conflict'
             setSyncState('conflict')
             return
           }
@@ -890,6 +1004,7 @@ export function useWorkbench() {
             }
           } else {
             clearPendingPush()
+            lastSyncOutcomeRef.current = 'synced'
             setSyncState('synced')
           }
         })
@@ -914,6 +1029,7 @@ export function useWorkbench() {
               }
               conflictRef.current = c
               setConflict(c)
+              lastSyncOutcomeRef.current = 'conflict'
               setSyncState('conflict')
               return
             }
@@ -922,7 +1038,10 @@ export function useWorkbench() {
           }
         }
         if (!isStillConnected(cfg, startEpoch)) return
-        setSyncError(err instanceof Error ? err.message : '从私有仓库拉取失败')
+        const errMsg = err instanceof Error ? err.message : '从私有仓库拉取失败'
+        lastSyncErrorRef.current = errMsg
+        lastSyncOutcomeRef.current = 'error'
+        setSyncError(errMsg)
         setSyncState('error')
       } finally {
         isSyncingRef.current = false
@@ -1055,15 +1174,55 @@ export function useWorkbench() {
       }
     }
 
+    const handleOnline = () => {
+      const current = syncConfigRef.current
+      if (!current.token || !current.owner || !current.repo || !current.autoSync) return
+      if (conflictRef.current || isSyncingRef.current) return
+      const local = dataRef.current
+      const hasLocalUnsynced =
+        local.attachments.some(
+          (a) => a.kind === 'file' && (a.syncStatus === 'local_only' || a.syncStatus === 'error'),
+        ) ||
+        Boolean(local.pendingRepoDeletes && local.pendingRepoDeletes.length > 0) ||
+        (local.updatedAt !== current.lastSyncedDataUpdatedAt &&
+          (local.updatedAt !== EPOCH_ISO || !isDataEffectivelyEmpty(local)))
+      if (hasLocalUnsynced) {
+        void pushToCloud(false, true)
+      } else if (syncStateRef.current === 'error') {
+        void pullFromCloud(true)
+      }
+    }
+
     window.addEventListener('focus', triggerFocusPull)
     document.addEventListener('visibilitychange', handleVisibility)
     window.addEventListener('storage', handleStorage)
+    window.addEventListener('online', handleOnline)
     return () => {
       window.removeEventListener('focus', triggerFocusPull)
       document.removeEventListener('visibilitychange', handleVisibility)
       window.removeEventListener('storage', handleStorage)
+      window.removeEventListener('online', handleOnline)
     }
-  }, [clearPendingPush, pullFromCloud])
+  }, [clearPendingPush, pullFromCloud, pushToCloud])
+
+  // Warn before closing/reloading while a push timer, sync, or file upload is in flight
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      const cfg = syncConfigRef.current
+      if (!cfg.token || !cfg.owner || !cfg.repo) return
+      const hasUploading = dataRef.current.attachments.some(
+        (a) => a.kind === 'file' && a.syncStatus === 'uploading',
+      )
+      if (debounceTimerRef.current !== null || isSyncingRef.current || hasUploading) {
+        e.preventDefault()
+        e.returnValue = ''
+      }
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload)
+    }
+  }, [])
 
   // Debounced auto-push on genuine local data mutation
   useEffect(() => {
@@ -1290,7 +1449,7 @@ export function useWorkbench() {
   )
 
   const resolveConflict = useCallback(
-    async (choice: 'use_remote' | 'use_local') => {
+    async (resolution: ConflictResolution) => {
       const active = conflictRef.current
       if (!active) return
 
@@ -1298,7 +1457,8 @@ export function useWorkbench() {
       conflictRef.current = null
       setConflict(null)
 
-      if (choice === 'use_remote') {
+      if (resolution === 'use_remote') {
+        undoStackRef.current = []
         const nowIso = new Date().toISOString()
         replaceDataSync(active.remoteData)
         void pruneCachedFiles(new Set(active.remoteData.attachments.map((a) => a.id)))
@@ -1308,8 +1468,25 @@ export function useWorkbench() {
           lastRemoteDataSha: active.remoteDataSha,
           lastSyncedDataUpdatedAt: active.remoteData.updatedAt,
         }))
+        lastSyncOutcomeRef.current = 'synced'
         setSyncState('synced')
         flushDeferredMaterialize()
+      } else if (resolution === 'merge') {
+        const merged = mergeWorkbenchData(active.localData, active.remoteData)
+        replaceDataSync(merged)
+        void pruneCachedFiles(new Set(merged.attachments.map((a) => a.id)))
+        commitSyncConfig((prev) => ({
+          ...(active.pendingConfig ?? prev),
+          lastRemoteDataSha: active.remoteDataSha,
+        }))
+        const cfg = syncConfigRef.current
+        if (cfg.token && cfg.owner && cfg.repo) {
+          await pushToCloud(false, true)
+        }
+        if (!conflictRef.current && lastSyncOutcomeRef.current !== 'error') {
+          showNotice('已智能合并双端数据并同步')
+          flushDeferredMaterialize()
+        }
       } else {
         if (active.pendingConfig) {
           // Commit pendingConfig WITHOUT lastRemoteDataSha; pushToCloud will stamp it on success
@@ -1324,7 +1501,243 @@ export function useWorkbench() {
         }
       }
     },
-    [clearPendingPush, commitSyncConfig, flushDeferredMaterialize, pushToCloud, replaceDataSync],
+    [
+      clearPendingPush,
+      commitSyncConfig,
+      flushDeferredMaterialize,
+      pushToCloud,
+      replaceDataSync,
+      showNotice,
+    ],
+  )
+
+  const syncNow = useCallback(async (): Promise<{
+    ok: boolean
+    message?: string
+    error?: string
+  }> => {
+    const cfg = syncConfigRef.current
+    if (!cfg.token || !cfg.owner || !cfg.repo) {
+      return { ok: false, error: '尚未连接私有仓库' }
+    }
+    if (conflictRef.current) {
+      return { ok: false, error: '存在待处理的同步冲突，请先解决冲突' }
+    }
+    if (isSyncingRef.current) {
+      return { ok: false, error: '正在同步中，请稍候' }
+    }
+
+    clearPendingPush()
+
+    const local = dataRef.current
+    const prevSha = cfg.lastRemoteDataSha
+    const prevUpdatedAt = local.updatedAt
+    const hasLocalFilesPending = local.attachments.some(
+      (a) => a.kind === 'file' && (a.syncStatus === 'local_only' || a.syncStatus === 'error'),
+    )
+    const hasPendingDeletes = Boolean(local.pendingRepoDeletes && local.pendingRepoDeletes.length > 0)
+    const hasLocalEdits =
+      local.updatedAt !== cfg.lastSyncedDataUpdatedAt &&
+      (local.updatedAt !== EPOCH_ISO || !isDataEffectivelyEmpty(local))
+    const shouldPush = hasLocalEdits || hasLocalFilesPending || hasPendingDeletes
+
+    if (shouldPush) {
+      await pushToCloud(false, true)
+    } else {
+      await pullFromCloud(false)
+    }
+
+    if (conflictRef.current || lastSyncOutcomeRef.current === 'conflict') {
+      return { ok: false, error: '检测到云端与本地数据冲突，请选择处理方式' }
+    }
+    if (lastSyncOutcomeRef.current === 'error' || lastSyncErrorRef.current) {
+      return { ok: false, error: lastSyncErrorRef.current || '同步失败' }
+    }
+
+    let message: string
+    if (shouldPush) {
+      const stillHasErroredFile = dataRef.current.attachments.some(
+        (a) => a.kind === 'file' && a.syncStatus === 'error',
+      )
+      message = stillHasErroredFile
+        ? '工作台数据已同步（部分附件上传失败，请检查文件库）'
+        : '已同步最新改动至私有仓库'
+    } else {
+      const changed =
+        syncConfigRef.current.lastRemoteDataSha !== prevSha ||
+        dataRef.current.updatedAt !== prevUpdatedAt
+      message = changed ? '已从私有仓库拉取最新数据' : '云端已是最新状态'
+    }
+
+    showNotice(message)
+    return { ok: true, message }
+  }, [clearPendingPush, pullFromCloud, pushToCloud, showNotice])
+
+  const updateToken = useCallback(
+    async (newToken: string): Promise<{ ok: boolean; error?: string }> => {
+      const cleanToken = newToken.trim()
+      if (!cleanToken) {
+        return { ok: false, error: '请输入新的 GitHub Personal Access Token' }
+      }
+      const cur = syncConfigRef.current
+      if (!cur.owner || !cur.repo) {
+        return { ok: false, error: '当前尚未配置私有仓库' }
+      }
+
+      try {
+        const verified = await verifyPrivateRepoAccess(cleanToken, cur.owner, cur.repo)
+        if (syncConfigRef.current.owner !== cur.owner || syncConfigRef.current.repo !== cur.repo) {
+          return { ok: false, error: '仓库配置已变更，请重试' }
+        }
+        connectionEpochRef.current += 1
+        const updatedCfg = commitSyncConfig((prev) => ({
+          ...prev,
+          token: cleanToken,
+          githubLogin: verified.login,
+        }))
+        lastSyncErrorRef.current = null
+        setSyncError(null)
+        if (syncStateRef.current === 'error' || syncStateRef.current === 'unconfigured') {
+          setSyncState(updatedCfg.lastSyncedAt ? 'synced' : 'idle')
+        }
+        showNotice('GitHub Token 已更新')
+        if (updatedCfg.autoSync && !conflictRef.current && !isSyncingRef.current) {
+          void pullFromCloud(true)
+        }
+        return { ok: true }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '验证新 Token 失败',
+        }
+      }
+    },
+    [commitSyncConfig, pullFromCloud, showNotice],
+  )
+
+  const fetchCloudHistory = useCallback(
+    async (
+      limit = 20,
+    ): Promise<{ ok: boolean; commits?: DataCommitHistoryItem[]; error?: string }> => {
+      const cfg = syncConfigRef.current
+      if (!cfg.token || !cfg.owner || !cfg.repo) {
+        return { ok: false, error: '尚未连接私有仓库' }
+      }
+      try {
+        const commits = await fetchRepoDataHistory(
+          cfg.token,
+          cfg.owner,
+          cfg.repo,
+          cfg.branch,
+          limit,
+        )
+        return { ok: true, commits }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '获取云端历史版本失败',
+        }
+      }
+    },
+    [],
+  )
+
+  const previewCloudCommit = useCallback(
+    async (commitSha: string): Promise<{ ok: boolean; data?: WorkbenchData; error?: string }> => {
+      const cfg = syncConfigRef.current
+      if (!cfg.token || !cfg.owner || !cfg.repo) {
+        return { ok: false, error: '尚未连接私有仓库' }
+      }
+      const cleanSha = commitSha.trim()
+      if (!cleanSha) {
+        return { ok: false, error: '无效的历史版本号' }
+      }
+      try {
+        const snap = await fetchRepoDataAtRef(cfg.token, cfg.owner, cfg.repo, cleanSha)
+        return { ok: true, data: snap.data }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '读取云端历史版本失败',
+        }
+      }
+    },
+    [],
+  )
+
+  const restoreFromCloudCommit = useCallback(
+    async (commitSha: string): Promise<{ ok: boolean; error?: string }> => {
+      const cfg = syncConfigRef.current
+      if (!cfg.token || !cfg.owner || !cfg.repo) {
+        return { ok: false, error: '尚未连接私有仓库' }
+      }
+      const cleanSha = commitSha.trim()
+      if (!cleanSha) {
+        return { ok: false, error: '无效的历史版本号' }
+      }
+      try {
+        const snap = await fetchRepoDataAtRef(cfg.token, cfg.owner, cfg.repo, cleanSha)
+        const prevSnapshot = dataRef.current
+        clearPendingPush()
+        pendingPushAfterSyncRef.current = null
+        if (syncConfigRef.current.token && syncConfigRef.current.autoSync) {
+          commitSyncConfig((prev) => ({ ...prev, autoSync: false }))
+        }
+        replaceDataSync({
+          ...snap.data,
+          updatedAt: new Date().toISOString(),
+        })
+        pushUndoSnapshot(prevSnapshot, '已回溯云端历史版本')
+        return { ok: true }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '回溯云端历史版本失败',
+        }
+      }
+    },
+    [clearPendingPush, commitSyncConfig, pushUndoSnapshot, replaceDataSync],
+  )
+
+  const retryAttachmentUpload = useCallback(
+    async (attachmentId: string): Promise<{ ok: boolean; error?: string }> => {
+      const target = dataRef.current.attachments.find((a) => a.id === attachmentId)
+      if (!target || target.kind !== 'file') {
+        return { ok: false, error: '未找到对应的文件附件' }
+      }
+
+      patchDataSilently((prev) => ({
+        ...prev,
+        attachments: prev.attachments.map((a) =>
+          a.id === attachmentId ? { ...a, syncStatus: 'local_only', syncError: undefined } : a,
+        ),
+      }))
+
+      const cfg = syncConfigRef.current
+      if (!cfg.token || !cfg.owner || !cfg.repo) {
+        return { ok: false, error: '尚未连接私有仓库' }
+      }
+
+      // Pass includeErroredFiles=false so only this reset attachment (+ pending local_only items) upload
+      await pushToCloud(false, false)
+
+      const updated = dataRef.current.attachments.find((a) => a.id === attachmentId)
+      if (updated?.syncStatus === 'synced') {
+        showNotice(`已重新上传「${shortLabel(updated.name)}」`)
+        return { ok: true }
+      }
+      if (updated?.syncStatus === 'error') {
+        return { ok: false, error: updated.syncError || '文件重新上传失败' }
+      }
+      if (conflictRef.current) {
+        return { ok: false, error: '同步时检测到数据冲突，请先处理冲突' }
+      }
+      if (lastSyncErrorRef.current) {
+        return { ok: false, error: lastSyncErrorRef.current }
+      }
+      return { ok: true }
+    },
+    [patchDataSilently, pushToCloud, showNotice],
   )
 
   // --- Attachment & File Library Actions ---
@@ -1781,12 +2194,13 @@ export function useWorkbench() {
     }) => {
       const title = input.title.trim()
       if (!title) return
+      const targetDate = input.date.trim()
       mutateData((prev) => {
-        const sameDay = prev.todos.filter((t) => t.date === input.date)
+        const sameDay = prev.todos.filter((t) => t.date === targetDate)
         const nextOrder = sameDay.length > 0 ? Math.max(...sameDay.map((t) => t.order)) + 1 : 0
         const item: TodoItem = {
           id: uid('todo'),
-          date: input.date,
+          date: targetDate,
           title,
           status: 'todo',
           priority: input.priority,
@@ -1806,16 +2220,91 @@ export function useWorkbench() {
 
   const updateTodo = useCallback(
     (id: string, patch: Partial<Omit<TodoItem, 'id'>>) => {
-      mutateData((prev) => ({
-        ...prev,
-        todos: prev.todos.map((t) => {
-          if (t.id !== id) return t
-          const nextStatus = patch.status ?? t.status
-          const completedAt =
-            nextStatus === 'done' ? t.completedAt || new Date().toISOString() : undefined
-          return { ...t, ...patch, completedAt }
-        }),
-      }))
+      const existing = dataRef.current.todos.find((t) => t.id === id)
+      if (!existing) return
+
+      const dateChanged = patch.date !== undefined && patch.date !== existing.date
+      const prevSnapshot = dateChanged ? dataRef.current : null
+
+      mutateData((prev) => {
+        let nextOrder: number | undefined
+        if (dateChanged && patch.order === undefined && patch.date !== undefined) {
+          const sameDateOrders = prev.todos
+            .filter((t) => t.id !== id && t.date === patch.date)
+            .map((t) => t.order)
+          nextOrder = sameDateOrders.length > 0 ? Math.max(...sameDateOrders) + 1 : 0
+        }
+
+        return {
+          ...prev,
+          todos: prev.todos.map((t) => {
+            if (t.id !== id) return t
+            const nextStatus = patch.status ?? t.status
+            const completedAt =
+              nextStatus === 'done' ? t.completedAt || new Date().toISOString() : undefined
+            const clearRollover = patch.date === '' && !('rolledOverFrom' in patch)
+            return {
+              ...t,
+              ...patch,
+              ...(nextOrder !== undefined ? { order: nextOrder } : {}),
+              ...(clearRollover ? { rolledOverFrom: undefined } : {}),
+              completedAt,
+            }
+          }),
+        }
+      })
+
+      if (dateChanged && prevSnapshot && patch.date !== undefined) {
+        const label =
+          patch.date === ''
+            ? '已移至收集箱'
+            : existing.date === ''
+              ? `已排入日程（${patch.date}）`
+              : `已改期至 ${patch.date}`
+        pushUndoSnapshot(prevSnapshot, label)
+      }
+    },
+    [mutateData, pushUndoSnapshot],
+  )
+
+  const reorderTodo = useCallback(
+    (todoId: string, direction: 'up' | 'down') => {
+      mutateData((prev) => {
+        const target = prev.todos.find((t) => t.id === todoId)
+        if (!target || target.status === 'done') return prev
+
+        const group = prev.todos
+          .filter(
+            (t) =>
+              t.date === target.date &&
+              t.status === target.status &&
+              t.priority === target.priority,
+          )
+          .sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt))
+
+        const idx = group.findIndex((t) => t.id === todoId)
+        if (idx < 0) return prev
+        const swapIdx = direction === 'up' ? idx - 1 : idx + 1
+        if (swapIdx < 0 || swapIdx >= group.length) return prev
+
+        const reordered = [...group]
+        const tmp = reordered[idx]
+        reordered[idx] = reordered[swapIdx]
+        reordered[swapIdx] = tmp
+
+        const orderById = new Map<string, number>()
+        reordered.forEach((item, index) => {
+          orderById.set(item.id, index)
+        })
+
+        return {
+          ...prev,
+          todos: prev.todos.map((t) => {
+            const nextOrder = orderById.get(t.id)
+            return nextOrder !== undefined ? { ...t, order: nextOrder } : t
+          }),
+        }
+      })
     },
     [mutateData],
   )
@@ -1854,12 +2343,16 @@ export function useWorkbench() {
 
   const deleteTodo = useCallback(
     (id: string) => {
+      const target = dataRef.current.todos.find((t) => t.id === id)
+      if (!target) return
+      const prevSnapshot = dataRef.current
       mutateData((prev) => ({
         ...prev,
         todos: prev.todos.filter((t) => t.id !== id),
       }))
+      pushUndoSnapshot(prevSnapshot, `已删除待办「${shortLabel(target.title || '未命名')}」`)
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
   )
 
   const addSubtask = useCallback(
@@ -1871,6 +2364,27 @@ export function useWorkbench() {
         todos: prev.todos.map((t) =>
           t.id === todoId
             ? { ...t, subtasks: [...t.subtasks, { id: uid('sub'), title: clean, done: false }] }
+            : t,
+        ),
+      }))
+    },
+    [mutateData],
+  )
+
+  const updateSubtask = useCallback(
+    (todoId: string, subtaskId: string, title: string) => {
+      const clean = title.trim()
+      if (!clean) return
+      mutateData((prev) => ({
+        ...prev,
+        todos: prev.todos.map((t) =>
+          t.id === todoId
+            ? {
+                ...t,
+                subtasks: t.subtasks.map((s) =>
+                  s.id === subtaskId ? { ...s, title: clean } : s,
+                ),
+              }
             : t,
         ),
       }))
@@ -1897,42 +2411,99 @@ export function useWorkbench() {
 
   const deleteSubtask = useCallback(
     (todoId: string, subtaskId: string) => {
+      const targetTodo = dataRef.current.todos.find((t) => t.id === todoId)
+      if (!targetTodo || !targetTodo.subtasks.some((s) => s.id === subtaskId)) return
+      const prevSnapshot = dataRef.current
       mutateData((prev) => ({
         ...prev,
         todos: prev.todos.map((t) =>
           t.id === todoId ? { ...t, subtasks: t.subtasks.filter((s) => s.id !== subtaskId) } : t,
         ),
       }))
+      pushUndoSnapshot(prevSnapshot, '已删除子任务')
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
   )
 
   const rolloverTodos = useCallback(
     (todoIds: string[], targetDate: string) => {
       if (todoIds.length === 0) return
       const idSet = new Set(todoIds)
+      const matched = dataRef.current.todos.filter((t) => idSet.has(t.id) && t.date !== targetDate)
+      if (matched.length === 0) return
+
+      const prevSnapshot = dataRef.current
       mutateData((prev) => {
-        const existingOrders = prev.todos.filter((t) => t.date === targetDate).map((t) => t.order)
+        const existingOrders = prev.todos
+          .filter((t) => t.date === targetDate && !idSet.has(t.id))
+          .map((t) => t.order)
         let nextOrder = existingOrders.length > 0 ? Math.max(...existingOrders) + 1 : 0
         return {
           ...prev,
           todos: prev.todos.map((t) => {
-            if (!idSet.has(t.id)) return t
+            if (!idSet.has(t.id) || t.date === targetDate) return t
             return {
               ...t,
-              rolledOverFrom: t.rolledOverFrom || t.date,
+              rolledOverFrom: t.rolledOverFrom || (t.date || undefined),
               date: targetDate,
               order: nextOrder++,
             }
           }),
         }
       })
+      pushUndoSnapshot(prevSnapshot, `已结转 ${matched.length} 项待办至 ${targetDate}`)
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
+  )
+
+  const postponeTodosToDate = useCallback(
+    (todoIds: string[], targetDate: string, label?: string) => {
+      if (todoIds.length === 0) return
+      const idSet = new Set(todoIds)
+      const matched = dataRef.current.todos.filter((t) => idSet.has(t.id) && t.date !== targetDate)
+      if (matched.length === 0) return
+
+      const prevSnapshot = dataRef.current
+      const todayStr = getTodayStr()
+      mutateData((prev) => {
+        const existingOrders = prev.todos
+          .filter((t) => t.date === targetDate && !idSet.has(t.id))
+          .map((t) => t.order)
+        let nextOrder = existingOrders.length > 0 ? Math.max(...existingOrders) + 1 : 0
+        return {
+          ...prev,
+          todos: prev.todos.map((t) => {
+            if (!idSet.has(t.id) || t.date === targetDate) return t
+            const fromDatedPastOrToday = Boolean(t.date) && t.date <= todayStr
+            const nextRolledOverFrom =
+              targetDate && fromDatedPastOrToday
+                ? t.rolledOverFrom || (t.date || undefined)
+                : targetDate
+                  ? t.rolledOverFrom
+                  : undefined
+            return {
+              ...t,
+              rolledOverFrom: nextRolledOverFrom,
+              date: targetDate,
+              order: nextOrder++,
+            }
+          }),
+        }
+      })
+      const noticeText =
+        label ||
+        (targetDate
+          ? `已顺延 ${matched.length} 项待办至 ${targetDate}`
+          : `已将 ${matched.length} 项待办移至收集箱`)
+      pushUndoSnapshot(prevSnapshot, noticeText)
+    },
+    [mutateData, pushUndoSnapshot],
   )
 
   const dismissRolloverForDate = useCallback(
     (dateStr: string) => {
+      if (dataRef.current.dismissedRolloverDates.includes(dateStr)) return
+      const prevSnapshot = dataRef.current
       mutateData((prev) => {
         if (prev.dismissedRolloverDates.includes(dateStr)) return prev
         return {
@@ -1940,8 +2511,9 @@ export function useWorkbench() {
           dismissedRolloverDates: [...prev.dismissedRolloverDates, dateStr],
         }
       })
+      pushUndoSnapshot(prevSnapshot, '已忽略结转提醒')
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
   )
 
   // --- Weekly Goals ---
@@ -1988,13 +2560,17 @@ export function useWorkbench() {
 
   const deleteWeeklyGoal = useCallback(
     (id: string) => {
+      const target = dataRef.current.weeklyGoals.find((g) => g.id === id)
+      if (!target) return
+      const prevSnapshot = dataRef.current
       mutateData((prev) => ({
         ...prev,
         weeklyGoals: prev.weeklyGoals.filter((g) => g.id !== id),
         todos: prev.todos.map((t) => (t.weeklyGoalId === id ? { ...t, weeklyGoalId: undefined } : t)),
       }))
+      pushUndoSnapshot(prevSnapshot, `已删除周目标「${shortLabel(target.title || '未命名')}」`)
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
   )
 
   const addMilestone = useCallback(
@@ -2009,6 +2585,27 @@ export function useWorkbench() {
                 ...g,
                 progressMode: 'manual',
                 milestones: [...g.milestones, { id: uid('ms'), title: clean, done: false }],
+              }
+            : g,
+        ),
+      }))
+    },
+    [mutateData],
+  )
+
+  const updateMilestone = useCallback(
+    (goalId: string, milestoneId: string, title: string) => {
+      const clean = title.trim()
+      if (!clean) return
+      mutateData((prev) => ({
+        ...prev,
+        weeklyGoals: prev.weeklyGoals.map((g) =>
+          g.id === goalId
+            ? {
+                ...g,
+                milestones: g.milestones.map((m) =>
+                  m.id === milestoneId ? { ...m, title: clean } : m,
+                ),
               }
             : g,
         ),
@@ -2038,6 +2635,9 @@ export function useWorkbench() {
 
   const deleteMilestone = useCallback(
     (goalId: string, milestoneId: string) => {
+      const targetGoal = dataRef.current.weeklyGoals.find((g) => g.id === goalId)
+      if (!targetGoal || !targetGoal.milestones.some((m) => m.id === milestoneId)) return
+      const prevSnapshot = dataRef.current
       mutateData((prev) => ({
         ...prev,
         weeklyGoals: prev.weeklyGoals.map((g) =>
@@ -2046,8 +2646,51 @@ export function useWorkbench() {
             : g,
         ),
       }))
+      pushUndoSnapshot(prevSnapshot, '已删除里程碑')
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
+  )
+
+  const rolloverGoalToNextWeek = useCallback(
+    (goalId: string): string | null => {
+      const goal = dataRef.current.weeklyGoals.find((g) => g.id === goalId)
+      if (!goal) return null
+
+      const nextWeekStart = addDays(goal.weekStart, 7)
+      const normalizedTitle = goal.title.trim()
+      const alreadyExists = dataRef.current.weeklyGoals.some(
+        (g) => g.weekStart === nextWeekStart && g.title.trim() === normalizedTitle,
+      )
+      if (alreadyExists) {
+        showNotice('下周已存在同名周目标')
+        return null
+      }
+
+      const newId = uid('goal')
+      const cloned: WeeklyGoal = {
+        id: newId,
+        weekStart: nextWeekStart,
+        title: goal.title,
+        description: goal.description,
+        priority: goal.priority,
+        projectId: goal.projectId,
+        progressMode: goal.progressMode,
+        manualProgress: 0,
+        milestones: goal.milestones
+          .filter((m) => !m.done)
+          .map((m) => ({ id: uid('ms'), title: m.title, done: false })),
+        attachmentIds: goal.attachmentIds ? [...goal.attachmentIds] : [],
+        createdAt: new Date().toISOString(),
+      }
+
+      mutateData((prev) => ({
+        ...prev,
+        weeklyGoals: [...prev.weeklyGoals, cloned],
+      }))
+      showNotice(`已将周目标「${shortLabel(goal.title)}」结转至下周`)
+      return newId
+    },
+    [mutateData, showNotice],
   )
 
   // --- Notes & Weekly Retros ---
@@ -2169,8 +2812,77 @@ export function useWorkbench() {
           },
         ],
       }))
+      materializeRecurringForDate(todayStr)
     },
-    [mutateData],
+    [materializeRecurringForDate, mutateData],
+  )
+
+  const updateRecurringRule = useCallback(
+    (
+      id: string,
+      patch: Partial<
+        Pick<
+          RecurringRule,
+          'title' | 'priority' | 'projectId' | 'notes' | 'frequency' | 'weekdays' | 'monthDay'
+        >
+      >,
+    ) => {
+      const existing = dataRef.current.recurringRules.find((r) => r.id === id)
+      if (!existing) return
+
+      mutateData((prev) => ({
+        ...prev,
+        recurringRules: prev.recurringRules.map((r) => {
+          if (r.id !== id) return r
+          const nextTitle =
+            patch.title !== undefined && patch.title.trim() ? patch.title.trim() : r.title
+          const nextFreq = patch.frequency ?? r.frequency
+          const rawWeekdays =
+            nextFreq === 'weekly'
+              ? patch.weekdays !== undefined
+                ? patch.weekdays
+                : r.weekdays
+              : undefined
+          const cleanWeekdays =
+            nextFreq === 'weekly'
+              ? [
+                  ...new Set(
+                    (rawWeekdays || [])
+                      .map((d) => (Number.isFinite(d) ? Math.trunc(d) : -1))
+                      .filter((d) => d >= 1 && d <= 7),
+                  ),
+                ]
+              : undefined
+          const nextMonthDay =
+            nextFreq === 'monthly'
+              ? Math.max(
+                  0,
+                  Math.min(31, Math.trunc(patch.monthDay ?? r.monthDay ?? 1)),
+                )
+              : undefined
+          return {
+            ...r,
+            title: nextTitle,
+            priority: patch.priority ?? r.priority,
+            projectId: 'projectId' in patch ? patch.projectId || undefined : r.projectId,
+            notes: patch.notes !== undefined ? patch.notes.trim() : r.notes,
+            frequency: nextFreq,
+            weekdays:
+              nextFreq === 'weekly'
+                ? cleanWeekdays && cleanWeekdays.length > 0
+                  ? cleanWeekdays
+                  : [1]
+                : undefined,
+            monthDay: nextMonthDay,
+          }
+        }),
+      }))
+
+      if (!existing.paused) {
+        materializeRecurringForDate(getTodayStr())
+      }
+    },
+    [materializeRecurringForDate, mutateData],
   )
 
   const toggleRecurringPause = useCallback(
@@ -2187,6 +2899,14 @@ export function useWorkbench() {
 
   const skipRecurringOnDate = useCallback(
     (ruleId: string, dateStr: string) => {
+      const rule = dataRef.current.recurringRules.find((r) => r.id === ruleId)
+      if (!rule) return
+      const hasRemovableTodo = dataRef.current.todos.some(
+        (t) => t.recurringRuleId === ruleId && t.date === dateStr && t.status !== 'done',
+      )
+      if (rule.skippedDates.includes(dateStr) && !hasRemovableTodo) return
+
+      const prevSnapshot = dataRef.current
       mutateData((prev) => ({
         ...prev,
         recurringRules: prev.recurringRules.map((r) =>
@@ -2198,18 +2918,54 @@ export function useWorkbench() {
           (t) => !(t.recurringRuleId === ruleId && t.date === dateStr && t.status !== 'done'),
         ),
       }))
+      pushUndoSnapshot(prevSnapshot, '已跳过本次重复任务')
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
+  )
+
+  const unskipRecurringOnDate = useCallback(
+    (id: string, dateStr: string) => {
+      const rule = dataRef.current.recurringRules.find((r) => r.id === id)
+      if (!rule) return
+
+      mutateData((prev) => {
+        const hasTodoForDate = prev.todos.some(
+          (t) => t.recurringRuleId === id && t.date === dateStr,
+        )
+        return {
+          ...prev,
+          recurringRules: prev.recurringRules.map((r) => {
+            if (r.id !== id) return r
+            return {
+              ...r,
+              skippedDates: r.skippedDates.filter((d) => d !== dateStr),
+              materializedDates: hasTodoForDate
+                ? r.materializedDates
+                : r.materializedDates.filter((d) => d !== dateStr),
+            }
+          }),
+        }
+      })
+
+      if (dateStr >= getTodayStr()) {
+        materializeRecurringForDate(dateStr)
+      }
+    },
+    [materializeRecurringForDate, mutateData],
   )
 
   const deleteRecurringRule = useCallback(
     (id: string) => {
+      const target = dataRef.current.recurringRules.find((r) => r.id === id)
+      if (!target) return
+      const prevSnapshot = dataRef.current
       mutateData((prev) => ({
         ...prev,
         recurringRules: prev.recurringRules.filter((r) => r.id !== id),
       }))
+      pushUndoSnapshot(prevSnapshot, `已删除重复规则「${shortLabel(target.title || '未命名')}」`)
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
   )
 
   // --- Projects / Tags ---
@@ -2235,8 +2991,39 @@ export function useWorkbench() {
     [mutateData],
   )
 
+  const toggleArchiveProject = useCallback(
+    (id: string) => {
+      const target = dataRef.current.projects.find((p) => p.id === id)
+      if (!target) return
+      const prevSnapshot = dataRef.current
+      const nextArchived = !target.archived
+      mutateData((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) => {
+          if (p.id !== id) return p
+          if (nextArchived) {
+            return { ...p, archived: true }
+          }
+          const restored = { ...p }
+          delete restored.archived
+          return restored
+        }),
+      }))
+      pushUndoSnapshot(
+        prevSnapshot,
+        nextArchived
+          ? `已归档项目「${shortLabel(target.name)}」`
+          : `已恢复项目「${shortLabel(target.name)}」`,
+      )
+    },
+    [mutateData, pushUndoSnapshot],
+  )
+
   const deleteProject = useCallback(
     (id: string) => {
+      const target = dataRef.current.projects.find((p) => p.id === id)
+      if (!target) return
+      const prevSnapshot = dataRef.current
       mutateData((prev) => ({
         ...prev,
         projects: prev.projects.filter((p) => p.id !== id),
@@ -2251,13 +3038,16 @@ export function useWorkbench() {
           a.projectId === id ? { ...a, projectId: undefined } : a,
         ),
       }))
+      pushUndoSnapshot(prevSnapshot, `已删除项目「${shortLabel(target.name)}」`)
     },
-    [mutateData],
+    [mutateData, pushUndoSnapshot],
   )
 
   // --- Bulk Data Controls ---
   const loadSampleDataset = useCallback(() => {
     clearPendingPush()
+    undoStackRef.current = []
+    dismissUndoNotice()
     // Pause autoSync while connected so loading demo data never silently overwrites the real private repo
     if (syncConfigRef.current.token && syncConfigRef.current.autoSync) {
       commitSyncConfig((prev) => ({ ...prev, autoSync: false }))
@@ -2270,18 +3060,20 @@ export function useWorkbench() {
         const sample = createSampleData()
         replaceDataSync(sample)
       })
-  }, [clearPendingPush, commitSyncConfig, replaceDataSync])
+  }, [clearPendingPush, commitSyncConfig, dismissUndoNotice, replaceDataSync])
 
   /** Clears ONLY local browser data & IndexedDB cache (resets to epoch 0 and pauses autoSync so cloud repo is never wiped). */
   const clearAllData = useCallback(() => {
     clearPendingPush()
     pendingPushAfterSyncRef.current = null
+    undoStackRef.current = []
+    dismissUndoNotice()
     void clearAllCachedFiles()
     if (syncConfigRef.current.token && syncConfigRef.current.autoSync) {
       commitSyncConfig((prev) => ({ ...prev, autoSync: false }))
     }
     replaceDataSync(createEmptyData())
-  }, [clearPendingPush, commitSyncConfig, replaceDataSync])
+  }, [clearPendingPush, commitSyncConfig, dismissUndoNotice, replaceDataSync])
 
   const importJsonData = useCallback(
     (jsonText: string): boolean => {
@@ -2289,6 +3081,12 @@ export function useWorkbench() {
         const parsed = normalizeWorkbenchData(JSON.parse(jsonText))
         if (!parsed) return false
         clearPendingPush()
+        pendingPushAfterSyncRef.current = null
+        undoStackRef.current = []
+        // Pause autoSync while connected so importing an older JSON never silently overwrites the private repo
+        if (syncConfigRef.current.token && syncConfigRef.current.autoSync) {
+          commitSyncConfig((prev) => ({ ...prev, autoSync: false }))
+        }
         const imported: WorkbenchData = { ...parsed, updatedAt: new Date().toISOString() }
         replaceDataSync(imported)
         void pruneCachedFiles(new Set(imported.attachments.map((a) => a.id)))
@@ -2297,29 +3095,52 @@ export function useWorkbench() {
         return false
       }
     },
-    [clearPendingPush, replaceDataSync],
+    [clearPendingPush, commitSyncConfig, replaceDataSync],
   )
+
+  const isEmpty = isDataEffectivelyEmpty(data)
+  const isConnected = Boolean(syncConfig.token && syncConfig.owner && syncConfig.repo)
+  const hasUnsyncedChanges =
+    isConnected &&
+    (syncState === 'syncing' ||
+      data.attachments.some(
+        (a) => a.kind === 'file' && (a.syncStatus === 'uploading' || a.syncStatus === 'local_only'),
+      ) ||
+      Boolean(data.pendingRepoDeletes && data.pendingRepoDeletes.length > 0) ||
+      (data.updatedAt !== syncConfig.lastSyncedDataUpdatedAt &&
+        (data.updatedAt !== EPOCH_ISO || !isEmpty)))
 
   return {
     data,
-    isEmpty: isDataEffectivelyEmpty(data),
+    isEmpty,
     syncConfig,
     syncState,
     syncError,
+    hasUnsyncedChanges,
     storageError,
     dismissStorageError,
     initialSyncDone,
     conflict,
+    undoNotice,
+    undoLastAction,
+    dismissUndoNotice,
+    showNotice,
     connectRepo,
     disconnectRepo,
     toggleAutoSync,
     pushToCloud,
     pullFromCloud,
+    syncNow,
+    updateToken,
+    fetchCloudHistory,
+    previewCloudCommit,
+    restoreFromCloudCommit,
     resolveConflict,
     uploadFileAttachment,
     addExternalLinkAttachment,
     resolveAttachmentBlob,
     updateAttachment,
+    retryAttachmentUpload,
     linkAttachmentToTodo,
     unlinkAttachmentFromTodo,
     linkAttachmentToGoal,
@@ -2329,30 +3150,38 @@ export function useWorkbench() {
     materializeRecurringForDate,
     addTodo,
     updateTodo,
+    reorderTodo,
     toggleTodoDone,
     toggleTodoInProgress,
     deleteTodo,
     addSubtask,
+    updateSubtask,
     toggleSubtask,
     deleteSubtask,
     rolloverTodos,
+    postponeTodosToDate,
     dismissRolloverForDate,
     addWeeklyGoal,
     updateWeeklyGoal,
     deleteWeeklyGoal,
     addMilestone,
+    updateMilestone,
     toggleMilestone,
     deleteMilestone,
+    rolloverGoalToNextWeek,
     updateDailyNote,
     saveDailyNote,
     updateWeeklyRetroField,
     saveWeeklyRetro,
     addRecurringRule,
+    updateRecurringRule,
     toggleRecurringPause,
     skipRecurringOnDate,
+    unskipRecurringOnDate,
     deleteRecurringRule,
     addProject,
     updateProject,
+    toggleArchiveProject,
     deleteProject,
     loadSampleDataset,
     clearAllData,
