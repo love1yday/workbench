@@ -159,8 +159,22 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [newProjectId, setNewProjectId] = useState<string>('')
   const [newGoalId, setNewGoalId] = useState<string>('')
 
-  const [inboxOpen, setInboxOpen] = useState(false)
-  const [showInboxDone, setShowInboxDone] = useState(false)
+  const initialHighlightedTodo = highlightTodoId
+    ? data.todos.find((t) => t.id === highlightTodoId) ?? null
+    : null
+
+  const [inboxOpen, setInboxOpen] = useState(
+    () =>
+      Boolean(inboxInitiallyOpen) ||
+      Boolean(initialHighlightedTodo && initialHighlightedTodo.date === ''),
+  )
+  const [showInboxDone, setShowInboxDone] = useState(() =>
+    Boolean(
+      initialHighlightedTodo &&
+        initialHighlightedTodo.date === '' &&
+        initialHighlightedTodo.status === 'done',
+    ),
+  )
   const [inboxTitle, setInboxTitle] = useState('')
   const [inboxPriority, setInboxPriority] = useState<Priority>('medium')
   const [inboxProjectId, setInboxProjectId] = useState<string>('')
@@ -170,6 +184,16 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [subtaskDrafts, setSubtaskDrafts] = useState<Record<string, string>>({})
   const [showDoneSection, setShowDoneSection] = useState(true)
+
+  const [prevInboxInitiallyOpen, setPrevInboxInitiallyOpen] = useState(() =>
+    Boolean(inboxInitiallyOpen),
+  )
+  const [prevHighlightTodoId, setPrevHighlightTodoId] = useState<string | null>(
+    () => highlightTodoId ?? null,
+  )
+  const [inboxScrollSeq, setInboxScrollSeq] = useState(() =>
+    inboxInitiallyOpen && !highlightTodoId ? 1 : 0,
+  )
 
   const [overdueOpen, setOverdueOpen] = useState(false)
   const [rolloverPickerOpen, setRolloverPickerOpen] = useState(false)
@@ -183,10 +207,51 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const noteDragCounterRef = useRef(0)
   const noteFileInputRef = useRef<HTMLInputElement>(null)
   const noteTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const noteSelectionRef = useRef<{ date: string; start: number; end: number } | null>(null)
   const inboxCardRef = useRef<HTMLDivElement>(null)
   const selectedDateRef = useRef(selectedDate)
   const notePreviewRef = useRef(notePreview)
   const onClearHighlightTodoRef = useRef(onClearHighlightTodo)
+  const onClearInboxOpenRef = useRef(onClearInboxOpen)
+  const highlightTodoIdRef = useRef(highlightTodoId)
+
+  // Sync external Inbox / highlight jump props into persistent local state during render
+  const nextInboxInitiallyOpen = Boolean(inboxInitiallyOpen)
+  if (nextInboxInitiallyOpen !== prevInboxInitiallyOpen) {
+    setPrevInboxInitiallyOpen(nextInboxInitiallyOpen)
+    if (nextInboxInitiallyOpen) {
+      setInboxOpen(true)
+      if (!highlightTodoId) {
+        setInboxScrollSeq((n) => n + 1)
+      }
+    }
+  }
+
+  const nextHighlightTodoId = highlightTodoId ?? null
+  if (nextHighlightTodoId !== prevHighlightTodoId) {
+    setPrevHighlightTodoId(nextHighlightTodoId)
+    if (nextHighlightTodoId) {
+      const target = data.todos.find((t) => t.id === nextHighlightTodoId)
+      if (target) {
+        if (target.date === '') {
+          setInboxOpen(true)
+          if (target.status === 'done') {
+            setShowInboxDone(true)
+          }
+        } else {
+          if (target.status === 'done') {
+            setShowDoneSection(true)
+          }
+          if (filterProjectId !== 'all' && target.projectId !== filterProjectId) {
+            setFilterProjectId('all')
+          }
+          if (filterGoalId !== 'all' && target.weeklyGoalId !== filterGoalId) {
+            setFilterGoalId('all')
+          }
+        }
+      }
+    }
+  }
 
   // Never materialize recurring rules retroactively onto historical dates
   useEffect(() => {
@@ -254,9 +319,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
     inboxProjectId && activeProjectIdSet.has(inboxProjectId) ? inboxProjectId : ''
   const effectiveNewGoalId = newGoalId && weekGoalIdSet.has(newGoalId) ? newGoalId : ''
 
+  const isFiltered = effectiveFilterProjectId !== 'all' || effectiveFilterGoalId !== 'all'
+
   const filteredTodos = useMemo(() => {
     return dayTodos.filter((t) => {
-      if (highlightTodoId && t.id === highlightTodoId) return true
       if (effectiveFilterProjectId !== 'all' && t.projectId !== effectiveFilterProjectId) {
         return false
       }
@@ -265,7 +331,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
       }
       return true
     })
-  }, [dayTodos, effectiveFilterProjectId, effectiveFilterGoalId, highlightTodoId])
+  }, [dayTodos, effectiveFilterProjectId, effectiveFilterGoalId])
 
   const activeTodos = useMemo(() => {
     return filteredTodos
@@ -389,9 +455,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const isHighlightedInDoneTodos = Boolean(
     highlightTodoId && doneTodos.some((t) => t.id === highlightTodoId),
   )
-  const isInboxOpen = inboxOpen || Boolean(inboxInitiallyOpen) || isHighlightedInInbox
-  const isInboxDoneOpen = showInboxDone || isHighlightedInInboxDone
-  const isDoneSectionOpen = showDoneSection || isHighlightedInDoneTodos
+  const isInboxOpen = inboxOpen
+  const isInboxDoneOpen = showInboxDone
+  const isDoneSectionOpen = showDoneSection
 
   const dailyNoteContent = data.dailyNotes[selectedDate]?.content || ''
   const dailyNoteContentRef = useRef(dailyNoteContent)
@@ -401,7 +467,23 @@ export const TodayView: React.FC<TodayViewProps> = ({
     notePreviewRef.current = notePreview
     dailyNoteContentRef.current = dailyNoteContent
     onClearHighlightTodoRef.current = onClearHighlightTodo
-  }, [selectedDate, notePreview, dailyNoteContent, onClearHighlightTodo])
+    onClearInboxOpenRef.current = onClearInboxOpen
+    highlightTodoIdRef.current = highlightTodoId
+  }, [
+    selectedDate,
+    notePreview,
+    dailyNoteContent,
+    onClearHighlightTodo,
+    onClearInboxOpen,
+    highlightTodoId,
+  ])
+
+  // Consume external inboxInitiallyOpen once so subsequent returns to TodayView don't force Inbox open
+  useEffect(() => {
+    if (inboxInitiallyOpen) {
+      onClearInboxOpenRef.current?.()
+    }
+  }, [inboxInitiallyOpen])
 
   // Smooth scroll to highlighted todo (scheduled or Inbox) and auto-clear after 2200ms
   useEffect(() => {
@@ -421,18 +503,30 @@ export const TodayView: React.FC<TodayViewProps> = ({
       window.cancelAnimationFrame(rafId)
       window.clearTimeout(timerId)
     }
-  }, [highlightTodoId, selectedDate, isInboxOpen])
+  }, [highlightTodoId, selectedDate])
 
-  // Smooth scroll to Inbox when opened externally (e.g. Command Palette / sidebar)
+  // Smooth scroll to Inbox when opened externally without a specific highlighted todo
   useEffect(() => {
-    if (!inboxInitiallyOpen) return
+    if (inboxScrollSeq === 0) return
     const rafId = window.requestAnimationFrame(() => {
+      if (highlightTodoIdRef.current) return
       inboxCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     })
     return () => window.cancelAnimationFrame(rafId)
-  }, [inboxInitiallyOpen])
+  }, [inboxScrollSeq])
 
-  const insertAttachmentIntoNote = async (files: File[]) => {
+  const recordNoteSelection = (el: HTMLTextAreaElement) => {
+    noteSelectionRef.current = {
+      date: selectedDate,
+      start: el.selectionStart ?? el.value.length,
+      end: el.selectionEnd ?? el.value.length,
+    }
+  }
+
+  const insertAttachmentIntoNote = async (
+    files: File[],
+    explicitSelection?: { start: number; end: number },
+  ) => {
     if (files.length === 0) return
     if (noteUploadingRef.current) {
       setNoteUploadErr('正在上传上一批附件，请稍候完成后再粘贴或插入。')
@@ -471,16 +565,44 @@ export const TodayView: React.FC<TodayViewProps> = ({
         const insertion = snippets.join('\n')
         const applyInsertion = (prevContent: string): string => {
           const el = noteTextareaRef.current
-          if (el && !notePreviewRef.current && selectedDateRef.current === targetDate) {
-            const rawStart = el.selectionStart ?? prevContent.length
-            const rawEnd = el.selectionEnd ?? prevContent.length
+          const isSameContext = !notePreviewRef.current && selectedDateRef.current === targetDate
+
+          let rawStart: number | null = null
+          let rawEnd: number | null = null
+
+          if (isSameContext) {
+            if (el && document.activeElement === el) {
+              rawStart = el.selectionStart ?? prevContent.length
+              rawEnd = el.selectionEnd ?? prevContent.length
+            } else if (explicitSelection) {
+              rawStart = explicitSelection.start
+              rawEnd = explicitSelection.end
+            } else {
+              const saved = noteSelectionRef.current
+              if (saved && saved.date === targetDate) {
+                rawStart = saved.start
+                rawEnd = saved.end
+              }
+            }
+          }
+
+          if (rawStart !== null && rawEnd !== null) {
             const start = Math.max(0, Math.min(prevContent.length, rawStart))
             const end = Math.max(start, Math.min(prevContent.length, rawEnd))
-            const prefix = start > 0 && !prevContent.slice(0, start).endsWith('\n') ? '\n' : ''
-            return (
-              prevContent.slice(0, start) + prefix + insertion + '\n' + prevContent.slice(end)
-            )
+            const before = prevContent.slice(0, start)
+            const after = prevContent.slice(end)
+            const prefix = before.length > 0 && !before.endsWith('\n') ? '\n' : ''
+            const suffix = after.length > 0 && !after.startsWith('\n') ? '\n' : ''
+            const nextVal = `${before}${prefix}${insertion}${suffix}${after}`
+            const nextCursor = before.length + prefix.length + insertion.length
+            noteSelectionRef.current = {
+              date: targetDate,
+              start: nextCursor,
+              end: nextCursor,
+            }
+            return nextVal
           }
+
           return prevContent.trim() ? `${prevContent.trimEnd()}\n\n${insertion}` : insertion
         }
 
@@ -514,7 +636,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
         setNoteUploadErr('正在上传上一批附件，请稍候完成后再粘贴。')
         return
       }
-      void insertAttachmentIntoNote(files)
+      const start = e.currentTarget.selectionStart ?? e.currentTarget.value.length
+      const end = e.currentTarget.selectionEnd ?? e.currentTarget.value.length
+      noteSelectionRef.current = { date: selectedDate, start, end }
+      void insertAttachmentIntoNote(files, { start, end })
     }
   }
 
@@ -1224,7 +1349,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       }
                       onToggleSubtask={(sid) => onToggleSubtask(todo.id, sid)}
                       onDeleteSubtask={(sid) => onDeleteSubtask(todo.id, sid)}
-                      showReorder={Boolean(onReorderTodo && reorderMeta?.show)}
+                      showReorder={Boolean(!isFiltered && onReorderTodo && reorderMeta?.show)}
                       canMoveUp={Boolean(reorderMeta?.canMoveUp)}
                       canMoveDown={Boolean(reorderMeta?.canMoveDown)}
                       onMoveUp={onReorderTodo ? () => onReorderTodo(todo.id, 'up') : undefined}
@@ -1837,7 +1962,15 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   ref={noteTextareaRef}
                   id="textarea-daily-note"
                   value={dailyNoteContent}
-                  onChange={(e) => onSaveDailyNote(selectedDate, e.target.value)}
+                  onChange={(e) => {
+                    onSaveDailyNote(selectedDate, e.target.value)
+                    recordNoteSelection(e.currentTarget)
+                  }}
+                  onFocus={(e) => recordNoteSelection(e.currentTarget)}
+                  onSelect={(e) => recordNoteSelection(e.currentTarget)}
+                  onClick={(e) => recordNoteSelection(e.currentTarget)}
+                  onKeyUp={(e) => recordNoteSelection(e.currentTarget)}
+                  onBlur={(e) => recordNoteSelection(e.currentTarget)}
                   onPaste={handleNotePaste}
                   rows={8}
                   placeholder="支持 Markdown、Ctrl+V 粘贴截图或拖拽文件上传，自动保存并同步到私有资料库…"

@@ -591,11 +591,11 @@ const ProjectDrilldownPanel: React.FC<ProjectDrilldownPanelProps> = ({
                         {prioMeta.short}
                       </span>
 
-                      {t.date && onJumpToDate ? (
+                      {onJumpToDate ? (
                         <button
                           type="button"
                           onClick={() => onJumpToDate(t.date, t.id)}
-                          title="跳转到该日查看待办"
+                          title={isInbox ? '跳转到收集箱查看待办' : '跳转到该日查看待办'}
                           className="min-w-0 truncate text-left font-medium text-[var(--text-primary)] hover:text-blue-600 hover:underline dark:hover:text-blue-400"
                         >
                           {t.title}
@@ -615,9 +615,20 @@ const ProjectDrilldownPanel: React.FC<ProjectDrilldownPanelProps> = ({
                       )}
 
                       {isInbox ? (
-                        <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                          收集箱
-                        </span>
+                        onJumpToDate ? (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToDate(t.date, t.id)}
+                            title="跳转到收集箱查看"
+                            className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition-colors hover:border-blue-500/35 hover:bg-blue-500/10 hover:text-blue-600 hover:underline dark:hover:text-blue-400"
+                          >
+                            收集箱
+                          </button>
+                        ) : (
+                          <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                            收集箱
+                          </span>
+                        )
                       ) : (
                         <button
                           type="button"

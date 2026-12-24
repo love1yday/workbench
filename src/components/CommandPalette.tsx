@@ -34,9 +34,9 @@ import type {
   Priority,
   ProjectTag,
   TodoItem,
-  WeeklyGoal,
   WorkbenchData,
 } from '../types'
+import { computeGoalProgress } from '../utils/analytics'
 import { PROJECT_COLORS } from '../utils/colors'
 import { formatChineseDate, formatWeekRange, getOverdueDays } from '../utils/dates'
 import { CATEGORY_LABELS, formatFileSize } from '../utils/fileHelpers'
@@ -127,23 +127,6 @@ function extractExcerpt(raw: string, query: string, maxLen = 78): string {
   return `${prefix}${clean.slice(start, end)}${suffix}`
 }
 
-function computeGoalProgressText(goal: WeeklyGoal, linkedTodos: TodoItem[]): string {
-  if (goal.progressMode === 'manual') {
-    return `手动进度 ${goal.manualProgress}%`
-  }
-  if (goal.milestones.length > 0) {
-    const done = goal.milestones.filter((m) => m.done).length
-    const pct = Math.round((done / goal.milestones.length) * 100)
-    return `${pct}% · ${done}/${goal.milestones.length} 里程碑`
-  }
-  if (linkedTodos.length > 0) {
-    const done = linkedTodos.filter((t) => t.status === 'done').length
-    const pct = Math.round((done / linkedTodos.length) * 100)
-    return `${pct}% · ${done}/${linkedTodos.length} 关联待办`
-  }
-  return '0% · 自动追踪'
-}
-
 const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
   onClose,
   data,
@@ -173,8 +156,10 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
   // Close on Escape globally while dialog is open
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopPropagation()
         onClose()
       }
     }
@@ -186,17 +171,6 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
     () => new Map(data.projects.map((p) => [p.id, p])),
     [data.projects],
   )
-
-  const linkedTodosByGoal = useMemo(() => {
-    const map = new Map<string, TodoItem[]>()
-    for (const t of data.todos) {
-      if (!t.weeklyGoalId) continue
-      const list = map.get(t.weeklyGoalId)
-      if (list) list.push(t)
-      else map.set(t.weeklyGoalId, [t])
-    }
-    return map
-  }, [data.todos])
 
   const commands = useMemo<
     Array<{
@@ -431,12 +405,13 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
           .sort((a, b) => b.weekStart.localeCompare(a.weekStart) || b.createdAt.localeCompare(a.createdAt))
           .slice(0, 8)
         for (const g of recentGoals) {
+          const prog = computeGoalProgress(g, data.todos)
           items.push({
             id: `goal-${g.id}`,
             section: '周目标',
             kind: 'goal',
             title: g.title || '未命名周目标',
-            subtitle: computeGoalProgressText(g, linkedTodosByGoal.get(g.id) || []),
+            subtitle: `${prog.percent}% · ${prog.label}`,
             meta: formatWeekRange(g.weekStart),
             project: g.projectId ? projectMap.get(g.projectId) : undefined,
             onSelect: () => {
@@ -564,7 +539,8 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
 
       for (const g of matchedGoals) {
         const matchedMilestone = g.milestones.find((m) => m.title.toLowerCase().includes(q))
-        const progressText = computeGoalProgressText(g, linkedTodosByGoal.get(g.id) || [])
+        const prog = computeGoalProgress(g, data.todos)
+        const progressText = `${prog.percent}% · ${prog.label}`
         const extra =
           matchedMilestone && !g.title.toLowerCase().includes(q)
             ? `里程碑：${matchedMilestone.title}`
@@ -689,7 +665,6 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
     data.weeklyGoals,
     data.weeklyRetros,
     filterTab,
-    linkedTodosByGoal,
     onClose,
     onJumpToDate,
     onJumpToInbox,
@@ -739,6 +714,8 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
 
     if (e.key === 'Escape') {
       e.preventDefault()
+      e.stopPropagation()
+      e.nativeEvent.stopPropagation()
       onClose()
     }
   }
@@ -767,7 +744,7 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
       onClick={onClose}
     >
       <div
-        id="command-palette-modal"
+        id="command-palette-dialog"
         role="dialog"
         aria-modal="true"
         aria-label="全局搜索与快捷命令"

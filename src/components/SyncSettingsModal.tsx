@@ -38,8 +38,8 @@ interface SyncSettingsModalProps {
   ) => Promise<{ action: string; login: string; fullName: string; isPrivate: boolean }>
   onDisconnect: () => void
   onToggleAutoSync: (enabled: boolean) => void
-  onPull: () => Promise<void>
-  onPush: () => Promise<void>
+  onPull: () => Promise<string | void>
+  onPush: () => Promise<string | void>
   onImportJson: (jsonText: string) => boolean
   onLoadSample: () => void
   onClearAll: () => void
@@ -94,11 +94,15 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [showToken, setShowToken] = useState(false)
   const [showGuide, setShowGuide] = useState(!syncConfig.token)
   const [connecting, setConnecting] = useState(false)
-  const [syncFeedback, setSyncFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+  const [syncFeedback, setSyncFeedback] = useState<{
+    type: 'ok' | 'info' | 'err'
+    text: string
+  } | null>(null)
   const [manualAction, setManualAction] = useState<{
     kind: 'pull' | 'push'
     done: boolean
   } | null>(null)
+  const manualActionSeqRef = useRef(0)
 
   // In-place token rotation state
   const [showRotateToken, setShowRotateToken] = useState(false)
@@ -167,6 +171,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault()
+    manualActionSeqRef.current += 1
     setSyncFeedback(null)
     setManualAction(null)
     setConnecting(true)
@@ -192,12 +197,30 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   }
 
   const handleManualPull = async () => {
+    const actionSeq = ++manualActionSeqRef.current
     setSyncFeedback(null)
     setManualAction({ kind: 'pull', done: false })
     try {
-      await onPull()
-      setManualAction((prev) => (prev?.kind === 'pull' ? { kind: 'pull', done: true } : prev))
+      const outcome = await onPull()
+      if (manualActionSeqRef.current !== actionSeq) return
+      if (outcome === 'synced') {
+        setManualAction(null)
+        setSyncFeedback({ type: 'ok', text: '已从云端拉取最新数据' })
+      } else if (outcome === 'busy') {
+        setManualAction(null)
+        setSyncFeedback({ type: 'info', text: '当前后台正在同步，请稍后再试' })
+      } else if (outcome === 'queued') {
+        setManualAction(null)
+        setSyncFeedback({ type: 'info', text: '已有同步任务进行中，本次推送已加入队列' })
+      } else if (outcome === 'conflict' || outcome === 'error' || outcome === 'unconfigured') {
+        setManualAction(null)
+      } else if (outcome === undefined) {
+        setManualAction((prev) => (prev?.kind === 'pull' ? { kind: 'pull', done: true } : prev))
+      } else {
+        setManualAction(null)
+      }
     } catch (err) {
+      if (manualActionSeqRef.current !== actionSeq) return
       setManualAction(null)
       setSyncFeedback({
         type: 'err',
@@ -207,12 +230,30 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   }
 
   const handleManualPush = async () => {
+    const actionSeq = ++manualActionSeqRef.current
     setSyncFeedback(null)
     setManualAction({ kind: 'push', done: false })
     try {
-      await onPush()
-      setManualAction((prev) => (prev?.kind === 'push' ? { kind: 'push', done: true } : prev))
+      const outcome = await onPush()
+      if (manualActionSeqRef.current !== actionSeq) return
+      if (outcome === 'synced') {
+        setManualAction(null)
+        setSyncFeedback({ type: 'ok', text: '已推送至云端私有仓库' })
+      } else if (outcome === 'busy') {
+        setManualAction(null)
+        setSyncFeedback({ type: 'info', text: '当前后台正在同步，请稍后再试' })
+      } else if (outcome === 'queued') {
+        setManualAction(null)
+        setSyncFeedback({ type: 'info', text: '已有同步任务进行中，本次推送已加入队列' })
+      } else if (outcome === 'conflict' || outcome === 'error' || outcome === 'unconfigured') {
+        setManualAction(null)
+      } else if (outcome === undefined) {
+        setManualAction((prev) => (prev?.kind === 'push' ? { kind: 'push', done: true } : prev))
+      } else {
+        setManualAction(null)
+      }
     } catch (err) {
+      if (manualActionSeqRef.current !== actionSeq) return
       setManualAction(null)
       setSyncFeedback({
         type: 'err',
@@ -223,12 +264,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   const handleUpdateTokenSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!onUpdateToken || updatingToken) return
+    if (!onUpdateToken || updatingToken || syncState === 'syncing') return
     const clean = rotateTokenInput.trim()
     if (!clean) {
       setRotateTokenError('请输入新的 GitHub Fine-grained Personal Access Token')
       return
     }
+    manualActionSeqRef.current += 1
     setRotateTokenError(null)
     setSyncFeedback(null)
     setManualAction(null)
@@ -321,6 +363,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   const handleConfirmRestore = async (commit: DataCommitHistoryItem) => {
     if (!onRestoreFromCloudCommit || restoringSha) return
+    manualActionSeqRef.current += 1
     setRestoringSha(commit.sha)
     setHistoryFeedback(null)
     setManualAction(null)
@@ -523,6 +566,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                         id="btn-disconnect-repo"
                         type="button"
                         onClick={() => {
+                          manualActionSeqRef.current += 1
                           onDisconnect()
                           setTokenInput('')
                           setOwnerInput(DEFAULT_SYNC_OWNER)
@@ -590,15 +634,20 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                           <button
                             id="btn-submit-rotate-token"
                             type="submit"
-                            disabled={updatingToken || !rotateTokenInput.trim()}
+                            disabled={updatingToken || syncState === 'syncing' || !rotateTokenInput.trim()}
+                            title={
+                              syncState === 'syncing'
+                                ? '当前正在同步，请等待同步完成后再更换 Token'
+                                : undefined
+                            }
                             className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                           >
-                            {updatingToken ? (
+                            {updatingToken || syncState === 'syncing' ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             ) : (
                               <Check className="h-3.5 w-3.5" />
                             )}
-                            {updatingToken ? '验证中…' : '验证并更新'}
+                            {updatingToken ? '验证中…' : syncState === 'syncing' ? '同步中…' : '验证并更新'}
                           </button>
                           <button
                             type="button"
@@ -976,7 +1025,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                 className={`rounded-lg border px-3 py-2 text-xs ${
                   effectiveSyncFeedback.type === 'ok'
                     ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                    : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    : effectiveSyncFeedback.type === 'info'
+                      ? 'border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                 }`}
               >
                 {effectiveSyncFeedback.text}

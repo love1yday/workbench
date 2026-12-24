@@ -121,18 +121,6 @@ export function App() {
     return () => window.clearInterval(id)
   }, [])
 
-  // Global Cmd/Ctrl + K shortcut to toggle Command Palette
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        setCommandPaletteOpen((prev) => !prev)
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [])
-
   const isRepoConnected = Boolean(wb.syncConfig.token && wb.syncConfig.owner && wb.syncConfig.repo)
 
   const todayPendingCount = useMemo(
@@ -265,6 +253,42 @@ export function App() {
     return wb.data.attachments.find((a) => a.id === previewAttachment.id) ?? null
   }, [previewAttachment, wb.data.attachments])
 
+  const hasBlockingModalOpen =
+    Boolean(wb.conflict) || syncModalOpen || Boolean(livePreviewAttachment)
+
+  const hasOtherDialogOpen = useCallback(() => {
+    return Array.from(document.querySelectorAll('[role="dialog"]')).some(
+      (el) => el.id !== 'command-palette-dialog',
+    )
+  }, [])
+
+  const handleOpenCommandPalette = useCallback(() => {
+    if (hasBlockingModalOpen || hasOtherDialogOpen()) return
+    setCommandPaletteOpen(true)
+  }, [hasBlockingModalOpen, hasOtherDialogOpen])
+
+  // Global Cmd/Ctrl + K shortcut to toggle Command Palette (blocked while another modal is open)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        if (commandPaletteOpen) {
+          e.preventDefault()
+          setCommandPaletteOpen(false)
+          return
+        }
+        if (hasBlockingModalOpen || hasOtherDialogOpen()) {
+          e.preventDefault()
+          return
+        }
+        e.preventDefault()
+        setCommandPaletteOpen(true)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [commandPaletteOpen, hasBlockingModalOpen, hasOtherDialogOpen])
+
   return (
     <div className="flex min-h-screen flex-col bg-[var(--bg-page)] text-[var(--text-primary)] md:flex-row">
       {/* Desktop Left Sidebar */}
@@ -285,7 +309,7 @@ export function App() {
           <button
             id="btn-open-command-palette"
             type="button"
-            onClick={() => setCommandPaletteOpen(true)}
+            onClick={handleOpenCommandPalette}
             className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 px-3 py-1.5 text-xs text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <span className="flex items-center gap-2">
@@ -404,7 +428,7 @@ export function App() {
           <button
             id="btn-mobile-search"
             type="button"
-            onClick={() => setCommandPaletteOpen(true)}
+            onClick={handleOpenCommandPalette}
             aria-label="全局搜索"
             className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--text-secondary)]"
           >
@@ -629,39 +653,6 @@ export function App() {
         })}
       </nav>
 
-      {/* Floating 5s Undo / Feedback Toast */}
-      {wb.undoNotice && (
-        <div
-          id="undo-toast"
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-16 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-zinc-700/80 bg-zinc-900/95 px-4 py-2.5 text-xs text-zinc-100 shadow-lg backdrop-blur dark:border-zinc-700 dark:bg-zinc-800/95 md:bottom-6"
-        >
-          <span className="max-w-[260px] truncate font-medium sm:max-w-sm">
-            {wb.undoNotice.message}
-          </span>
-          {wb.undoNotice.canUndo && (
-            <button
-              id="btn-undo-toast-action"
-              type="button"
-              onClick={wb.undoLastAction}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-blue-500/20 px-2 py-1 text-[11px] font-semibold text-blue-300 transition-colors hover:bg-blue-500/30"
-            >
-              <RotateCcw className="h-3 w-3" />
-              撤销
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={wb.dismissUndoNotice}
-            aria-label="关闭提示"
-            className="shrink-0 rounded-md p-0.5 text-zinc-400 transition-colors hover:bg-zinc-700/70 hover:text-zinc-100"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
       {/* Global Search & Command Palette (Cmd/Ctrl + K) */}
       {commandPaletteOpen && (
         <CommandPalette
@@ -725,6 +716,39 @@ export function App() {
 
       {/* Conflict Resolution Modal */}
       <ConflictModal conflict={wb.conflict} onResolve={wb.resolveConflict} />
+
+      {/* Floating 5s Undo / Feedback Toast (mounted after all modals with higher z-index) */}
+      {wb.undoNotice && (
+        <div
+          id="undo-toast"
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-16 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-3 rounded-xl border border-zinc-700/80 bg-zinc-900/95 px-4 py-2.5 text-xs text-zinc-100 shadow-lg backdrop-blur dark:border-zinc-700 dark:bg-zinc-800/95 md:bottom-6"
+        >
+          <span className="max-w-[260px] truncate font-medium sm:max-w-sm">
+            {wb.undoNotice.message}
+          </span>
+          {wb.undoNotice.canUndo && (
+            <button
+              id="btn-undo-toast-action"
+              type="button"
+              onClick={wb.undoLastAction}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-blue-500/20 px-2 py-1 text-[11px] font-semibold text-blue-300 transition-colors hover:bg-blue-500/30"
+            >
+              <RotateCcw className="h-3 w-3" />
+              撤销
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={wb.dismissUndoNotice}
+            aria-label="关闭提示"
+            className="shrink-0 rounded-md p-0.5 text-zinc-400 transition-colors hover:bg-zinc-700/70 hover:text-zinc-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   )
 }

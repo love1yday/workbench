@@ -63,7 +63,7 @@ interface FilesViewProps {
   onPreviewAttachment: (attachment: AttachmentItem) => void
   onResolveBlob: (attachment: AttachmentItem) => Promise<Blob>
   onToggleCompressImages: (enabled: boolean) => void
-  onSyncNow: () => Promise<void>
+  onSyncNow: () => Promise<string | void>
   onOpenSyncSettings: () => void
   onRetryUpload?: (attachmentId: string) => Promise<{ ok: boolean; error?: string }>
   initialProjectFilter?: string | null
@@ -118,7 +118,7 @@ function getIcon(category: AttachmentCategory) {
 }
 
 interface CachedThumbState {
-  id: string
+  key: string
   url: string | null
 }
 
@@ -131,9 +131,16 @@ const CachedImageThumb: React.FC<{
   name: string
   mimeType: string
 }> = ({ attachmentId, name, mimeType }) => {
-  const [thumb, setThumb] = useState<CachedThumbState>({ id: '', url: null })
   const isSvg =
     mimeType.toLowerCase().includes('svg') || name.toLowerCase().endsWith('.svg')
+  const cacheKey = `${attachmentId}|${isSvg ? 'svg' : 'img'}|${mimeType}`
+
+  const [thumb, setThumb] = useState<CachedThumbState | null>(null)
+  const [prevCacheKey, setPrevCacheKey] = useState(cacheKey)
+  if (cacheKey !== prevCacheKey) {
+    setPrevCacheKey(cacheKey)
+    setThumb(null)
+  }
 
   useEffect(() => {
     if (isSvg) return
@@ -146,7 +153,7 @@ const CachedImageThumb: React.FC<{
         const blobType = (blob.type || mimeType || '').toLowerCase()
         if (blobType.includes('svg')) return
         createdUrl = URL.createObjectURL(blob)
-        setThumb({ id: attachmentId, url: createdUrl })
+        setThumb({ key: cacheKey, url: createdUrl })
       })
       .catch(() => {
         // Fall back smoothly to ImageIcon
@@ -158,16 +165,16 @@ const CachedImageThumb: React.FC<{
         URL.revokeObjectURL(createdUrl)
       }
     }
-  }, [attachmentId, isSvg, mimeType])
+  }, [attachmentId, cacheKey, isSvg, mimeType])
 
-  const activeUrl = !isSvg && thumb.id === attachmentId ? thumb.url : null
+  const activeUrl = !isSvg && thumb?.key === cacheKey ? thumb.url : null
 
   if (activeUrl) {
     return (
       <img
         src={activeUrl}
         alt={name}
-        onError={() => setThumb({ id: attachmentId, url: null })}
+        onError={() => setThumb(null)}
         className="h-9 w-9 rounded-lg border border-[var(--border-hairline)] object-cover"
       />
     )
@@ -542,7 +549,10 @@ export const FilesView: React.FC<FilesViewProps> = ({
   }
 
   const handleJumpReference = (ref: AttachmentReference) => {
-    if ((ref.kind === 'todo' || ref.kind === 'note') && ref.date && onJumpToDate) {
+    if (ref.kind === 'todo' && onJumpToDate) {
+      setOpenRefsId(null)
+      onJumpToDate(ref.date || '', ref.todoId)
+    } else if (ref.kind === 'note' && ref.date && onJumpToDate) {
       setOpenRefsId(null)
       onJumpToDate(ref.date, ref.todoId)
     } else if ((ref.kind === 'goal' || ref.kind === 'retro') && ref.weekStart && onJumpToWeek) {
@@ -1057,7 +1067,8 @@ export const FilesView: React.FC<FilesViewProps> = ({
                             <ul className="space-y-1">
                               {refs.map((ref, idx) => {
                                 const canJump =
-                                  ((ref.kind === 'todo' || ref.kind === 'note') &&
+                                  (ref.kind === 'todo' && Boolean(onJumpToDate)) ||
+                                  (ref.kind === 'note' &&
                                     Boolean(ref.date) &&
                                     Boolean(onJumpToDate)) ||
                                   ((ref.kind === 'goal' || ref.kind === 'retro') &&
@@ -1111,6 +1122,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                           <form
                             onSubmit={(e) => handleSaveEdit(item, e)}
                             onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return
                               if (e.key === 'Escape') {
                                 e.preventDefault()
                                 cancelEditing()

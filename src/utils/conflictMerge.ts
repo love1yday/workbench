@@ -178,14 +178,14 @@ function diffTodos(local: TodoItem[], remote: TodoItem[]): CategoryDiff {
 }
 
 function describeGoalDetail(g: WeeklyGoal): string {
+  if (g.progressMode === 'auto') {
+    return `${g.weekStart} 周 · 自动追踪`
+  }
   if (g.milestones.length > 0) {
     const done = g.milestones.filter((m) => m.done).length
     return `${g.weekStart} 周 · ${done}/${g.milestones.length} 里程碑`
   }
-  if (g.progressMode === 'manual') {
-    return `${g.weekStart} 周 · 手动进度 ${g.manualProgress}%`
-  }
-  return `${g.weekStart} 周 · 自动追踪`
+  return `${g.weekStart} 周 · 手动进度 ${g.manualProgress}%`
 }
 
 function diffWeeklyGoals(local: WeeklyGoal[], remote: WeeklyGoal[]): CategoryDiff {
@@ -617,21 +617,37 @@ function pickPrimaryTodo(
   localItem: TodoItem,
   remoteItem: TodoItem,
   preferLocal: boolean,
-): { primary: TodoItem; secondary: TodoItem } {
+  localUpdatedTs: number,
+  remoteUpdatedTs: number,
+): {
+  primary: TodoItem
+  secondary: TodoItem
+  status: TaskStatus
+  completedAt: string | undefined
+} {
+  const primary = preferLocal ? localItem : remoteItem
+  const secondary = preferLocal ? remoteItem : localItem
   const localDone = localItem.status === 'done'
   const remoteDone = remoteItem.status === 'done'
+
+  let status: TaskStatus = primary.status
+  let completedAt: string | undefined = primary.completedAt
+
   if (localDone !== remoteDone) {
-    const localCompleted = parseTimestamp(localItem.completedAt)
-    const remoteCompleted = parseTimestamp(remoteItem.completedAt)
-    if (localCompleted !== remoteCompleted) {
-      return localCompleted > remoteCompleted
-        ? { primary: localItem, secondary: remoteItem }
-        : { primary: remoteItem, secondary: localItem }
+    if (primary.status === 'done') {
+      status = 'done'
+      completedAt = primary.completedAt
+    } else {
+      const doneCompletedTs = parseTimestamp(secondary.completedAt)
+      const otherDatasetUpdatedTs = preferLocal ? localUpdatedTs : remoteUpdatedTs
+      if (doneCompletedTs > 0 && doneCompletedTs >= otherDatasetUpdatedTs) {
+        status = 'done'
+        completedAt = secondary.completedAt
+      }
     }
   }
-  return preferLocal
-    ? { primary: localItem, secondary: remoteItem }
-    : { primary: remoteItem, secondary: localItem }
+
+  return { primary, secondary, status, completedAt }
 }
 
 function isAttachmentSyncedToCloud(a: AttachmentItem): boolean {
@@ -699,7 +715,9 @@ export function mergeWorkbenchData(
   local: WorkbenchData,
   remote: WorkbenchData,
 ): WorkbenchData {
-  const preferLocal = parseTimestamp(local.updatedAt) >= parseTimestamp(remote.updatedAt)
+  const localUpdatedTs = parseTimestamp(local.updatedAt)
+  const remoteUpdatedTs = parseTimestamp(remote.updatedAt)
+  const preferLocal = localUpdatedTs >= remoteUpdatedTs
 
   // 1. Projects
   const remoteProjectMap = new Map(remote.projects.map((p) => [p.id, p]))
@@ -731,9 +749,17 @@ export function mergeWorkbenchData(
       })
       continue
     }
-    const { primary, secondary } = pickPrimaryTodo(l, r, preferLocal)
+    const { primary, secondary, status, completedAt } = pickPrimaryTodo(
+      l,
+      r,
+      preferLocal,
+      localUpdatedTs,
+      remoteUpdatedTs,
+    )
     mergedTodos.push({
       ...primary,
+      status,
+      completedAt,
       notes: mergeTodoNotes(primary.notes, secondary.notes),
       subtasks: mergeSubtasks(primary.subtasks, secondary.subtasks),
       attachmentIds: [
