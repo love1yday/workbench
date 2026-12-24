@@ -316,7 +316,7 @@ export function App() {
               onPreviewAttachment={setPreviewAttachment}
               onResolveBlob={wb.resolveAttachmentBlob}
               onToggleCompressImages={wb.setCompressImages}
-              onSyncNow={() => wb.pushToCloud(false)}
+              onSyncNow={() => wb.pushToCloud(false, true)}
               onOpenSyncSettings={() => setSyncModalOpen(true)}
             />
           )}
@@ -390,7 +390,7 @@ export function App() {
         onDisconnect={wb.disconnectRepo}
         onToggleAutoSync={wb.toggleAutoSync}
         onPull={() => wb.pullFromCloud(false)}
-        onPush={() => wb.pushToCloud(false)}
+        onPush={() => wb.pushToCloud(false, true)}
         onImportJson={wb.importJsonData}
         onLoadSample={wb.loadSampleDataset}
         onClearAll={wb.clearAllData}

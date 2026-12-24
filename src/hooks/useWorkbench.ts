@@ -52,6 +52,22 @@ import {
 const AUTO_PUSH_DELAY_MS = 2500
 const FOCUS_CHECK_COOLDOWN_MS = 20000
 
+/** Compare actual business data ignoring top-level updatedAt so timestamp-only diffs never cause false conflicts. */
+function hasSameContent(a: WorkbenchData, b: WorkbenchData): boolean {
+  const strip = (d: WorkbenchData) => ({
+    projects: d.projects,
+    todos: d.todos,
+    weeklyGoals: d.weeklyGoals,
+    dailyNotes: d.dailyNotes,
+    weeklyRetros: d.weeklyRetros,
+    recurringRules: d.recurringRules,
+    attachments: d.attachments,
+    dismissedRolloverDates: d.dismissedRolloverDates,
+    compressImages: Boolean(d.compressImages),
+  })
+  return JSON.stringify(strip(a)) === JSON.stringify(strip(b))
+}
+
 export function useWorkbench() {
   const [data, setData] = useState<WorkbenchData>(() => loadLocalData())
   const [syncConfig, setSyncConfig] = useState<SyncConfig>(() => loadSyncConfig())
@@ -64,6 +80,7 @@ export function useWorkbench() {
 
   const dataRef = useRef(data)
   const syncConfigRef = useRef(syncConfig)
+  const conflictRef = useRef(conflict)
 
   const isSyncingRef = useRef(false)
   const lastFocusCheckRef = useRef(0)
@@ -75,37 +92,75 @@ export function useWorkbench() {
   }, [data])
 
   useEffect(() => {
-    syncConfigRef.current = syncConfig
-    if (syncConfig.token) {
-      saveSyncConfig(syncConfig)
+    conflictRef.current = conflict
+  }, [conflict])
+
+  const commitSyncConfig = useCallback((updater: (prev: SyncConfig) => SyncConfig) => {
+    const next = updater(syncConfigRef.current)
+    syncConfigRef.current = next
+    if (next.token) {
+      saveSyncConfig(next)
     }
-  }, [syncConfig])
+    setSyncConfig(next)
+    return next
+  }, [])
+
+  const clearPendingPush = useCallback(() => {
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current)
+      debounceTimerRef.current = null
+    }
+  }, [])
 
   const mutateData = useCallback((updater: (prev: WorkbenchData) => WorkbenchData) => {
     setData((prev) => {
       const next = updater(prev)
       if (next === prev) return prev
-      return {
+      const stamped: WorkbenchData = {
         ...next,
         updatedAt: new Date().toISOString(),
       }
+      dataRef.current = stamped
+      return stamped
     })
   }, [])
 
-  /** Upload any locally staged ('local_only' or 'error') binary files from IndexedDB to Private Repo */
+  /**
+   * Upload locally staged ('local_only') binary files from IndexedDB to Private Repo.
+   * Only retries previously errored items when `includeErrors` is true (explicit manual push),
+   * and NEVER bumps `updatedAt` on failure so a broken file cannot cause an infinite push loop.
+   */
   const uploadPendingLocalFiles = useCallback(
-    async (cfg: SyncConfig, sourceData: WorkbenchData): Promise<WorkbenchData> => {
+    async (
+      cfg: SyncConfig,
+      sourceData: WorkbenchData,
+      includeErrors = false,
+    ): Promise<WorkbenchData> => {
       const pending = sourceData.attachments.filter(
-        (a) => a.kind === 'file' && (a.syncStatus === 'local_only' || a.syncStatus === 'error'),
+        (a) =>
+          a.kind === 'file' &&
+          (a.syncStatus === 'local_only' || (includeErrors && a.syncStatus === 'error')),
       )
       if (pending.length === 0) return sourceData
 
       let updatedAttachments = [...sourceData.attachments]
-      let changed = false
+      let anySucceeded = false
+      let anyStatusUpdated = false
 
       for (const item of pending) {
         const blob = await getCachedFile(item.id)
-        if (!blob) continue
+        if (!blob) {
+          // Stale entry without local bytes: mark error once without bumping updatedAt
+          if (item.syncStatus !== 'error') {
+            updatedAttachments = updatedAttachments.map((a) =>
+              a.id === item.id
+                ? { ...a, syncStatus: 'error', syncError: '本地文件缓存已缺失，请重新上传' }
+                : a,
+            )
+            anyStatusUpdated = true
+          }
+          continue
+        }
         const targetPath = item.repoPath || buildRepoFilePath(item.date, item.id, item.name)
         try {
           const uploaded = await uploadRepoAttachmentFile(
@@ -128,54 +183,92 @@ export function useWorkbench() {
                 }
               : a,
           )
-          changed = true
+          anySucceeded = true
+          anyStatusUpdated = true
         } catch (err) {
           const msg = err instanceof Error ? err.message : '文件上传失败'
           updatedAttachments = updatedAttachments.map((a) =>
             a.id === item.id ? { ...a, syncStatus: 'error', syncError: msg } : a,
           )
-          changed = true
+          anyStatusUpdated = true
         }
       }
 
-      if (!changed) return sourceData
+      if (!anyStatusUpdated) return sourceData
       const nextData: WorkbenchData = {
         ...sourceData,
         attachments: updatedAttachments,
-        updatedAt: new Date().toISOString(),
+        // Only advance updatedAt if a file actually succeeded; failures must NOT re-trigger debounce pushes
+        updatedAt: anySucceeded ? new Date().toISOString() : sourceData.updatedAt,
       }
-      setData(nextData)
       dataRef.current = nextData
+      setData(nextData)
       return nextData
     },
     [],
   )
 
-  /** Push local data (and any pending IndexedDB files) to Private Repo with SHA conflict guard */
+  /** Push local data (and pending IndexedDB files) to Private Repo with content-aware SHA conflict guard */
   const pushToCloud = useCallback(
-    async (forceOverwrite = false) => {
+    async (forceOverwrite = false, includeErroredFiles = false) => {
       const cfg = syncConfigRef.current
       if (!cfg.token || !cfg.owner || !cfg.repo) return
       if (isSyncingRef.current) return
 
+      clearPendingPush()
       isSyncingRef.current = true
       setSyncState('syncing')
       setSyncError(null)
 
       try {
-        let local = await uploadPendingLocalFiles(cfg, dataRef.current)
+        let local = await uploadPendingLocalFiles(cfg, dataRef.current, includeErroredFiles)
         let targetSha = cfg.lastRemoteDataSha
 
         const remoteRes = await fetchRepoWorkbenchData(cfg.token, cfg.owner, cfg.repo, cfg.branch)
         if (remoteRes.exists) {
-          const remoteChanged = Boolean(cfg.lastRemoteDataSha) && remoteRes.sha !== cfg.lastRemoteDataSha
-          const differentPayload = remoteRes.data.updatedAt !== local.updatedAt
-          if (!forceOverwrite && remoteChanged && differentPayload) {
-            setConflict({
+          // If actual business content is already identical, align metadata silently — never conflict
+          if (hasSameContent(local, remoteRes.data)) {
+            const nowIso = new Date().toISOString()
+            dataRef.current = remoteRes.data
+            setData(remoteRes.data)
+            commitSyncConfig((prev) => ({
+              ...prev,
+              lastSyncedAt: nowIso,
+              lastRemoteDataSha: remoteRes.sha,
+              lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
+            }))
+            setSyncState('synced')
+            return
+          }
+
+          const remoteChanged =
+            Boolean(cfg.lastRemoteDataSha) && remoteRes.sha !== cfg.lastRemoteDataSha
+          const localDirty =
+            !cfg.lastSyncedDataUpdatedAt || local.updatedAt !== cfg.lastSyncedDataUpdatedAt
+
+          if (!forceOverwrite && remoteChanged) {
+            if (!localDirty) {
+              // Local had no unsynced edits — adopt remote silently
+              const nowIso = new Date().toISOString()
+              dataRef.current = remoteRes.data
+              setData(remoteRes.data)
+              commitSyncConfig((prev) => ({
+                ...prev,
+                lastSyncedAt: nowIso,
+                lastRemoteDataSha: remoteRes.sha,
+                lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
+              }))
+              setSyncState('synced')
+              return
+            }
+
+            const c: SyncConflict = {
               localData: local,
               remoteData: remoteRes.data,
               remoteDataSha: remoteRes.sha,
-            })
+            }
+            conflictRef.current = c
+            setConflict(c)
             setSyncState('conflict')
             return
           }
@@ -186,6 +279,7 @@ export function useWorkbench() {
 
         if (local.updatedAt === new Date(0).toISOString()) {
           local = { ...local, updatedAt: new Date().toISOString() }
+          dataRef.current = local
           setData(local)
         }
 
@@ -198,7 +292,7 @@ export function useWorkbench() {
           targetSha,
         )
         const nowIso = new Date().toISOString()
-        setSyncConfig((prev) => ({
+        commitSyncConfig((prev) => ({
           ...prev,
           lastSyncedAt: nowIso,
           lastRemoteDataSha: pushed.sha,
@@ -210,11 +304,26 @@ export function useWorkbench() {
           try {
             const latest = await fetchRepoWorkbenchData(cfg.token, cfg.owner, cfg.repo, cfg.branch)
             if (latest.exists) {
-              setConflict({
+              if (hasSameContent(dataRef.current, latest.data)) {
+                const nowIso = new Date().toISOString()
+                dataRef.current = latest.data
+                setData(latest.data)
+                commitSyncConfig((prev) => ({
+                  ...prev,
+                  lastSyncedAt: nowIso,
+                  lastRemoteDataSha: latest.sha,
+                  lastSyncedDataUpdatedAt: latest.data.updatedAt,
+                }))
+                setSyncState('synced')
+                return
+              }
+              const c: SyncConflict = {
                 localData: dataRef.current,
                 remoteData: latest.data,
                 remoteDataSha: latest.sha,
-              })
+              }
+              conflictRef.current = c
+              setConflict(c)
               setSyncState('conflict')
               return
             }
@@ -228,15 +337,15 @@ export function useWorkbench() {
         isSyncingRef.current = false
       }
     },
-    [uploadPendingLocalFiles],
+    [clearPendingPush, commitSyncConfig, uploadPendingLocalFiles],
   )
 
-  /** Pull from Private Repo and detect conflict if local also has unsynced edits */
+  /** Pull from Private Repo and only prompt conflict when BOTH sides have different real content */
   const pullFromCloud = useCallback(
     async (silentIfNoChange = false) => {
       const cfg = syncConfigRef.current
       if (!cfg.token || !cfg.owner || !cfg.repo) return
-      if (isSyncingRef.current) return
+      if (isSyncingRef.current || conflictRef.current) return
 
       isSyncingRef.current = true
       if (!silentIfNoChange) {
@@ -249,9 +358,8 @@ export function useWorkbench() {
         const local = dataRef.current
 
         if (!remoteRes.exists) {
-          // Repo has no workbench-data.json yet; push current local if non-empty
           if (!isDataEffectivelyEmpty(local)) {
-            const syncedLocal = await uploadPendingLocalFiles(cfg, local)
+            const syncedLocal = await uploadPendingLocalFiles(cfg, local, false)
             const pushed = await pushRepoWorkbenchData(
               cfg.token,
               cfg.owner,
@@ -260,13 +368,30 @@ export function useWorkbench() {
               syncedLocal,
             )
             const nowIso = new Date().toISOString()
-            setSyncConfig((prev) => ({
+            commitSyncConfig((prev) => ({
               ...prev,
               lastSyncedAt: nowIso,
               lastRemoteDataSha: pushed.sha,
               lastSyncedDataUpdatedAt: syncedLocal.updatedAt,
             }))
           }
+          setSyncState('synced')
+          return
+        }
+
+        // Identical business content → align SHA & timestamp silently
+        if (remoteRes.data.updatedAt === local.updatedAt || hasSameContent(local, remoteRes.data)) {
+          const nowIso = new Date().toISOString()
+          if (remoteRes.data.updatedAt !== local.updatedAt) {
+            dataRef.current = remoteRes.data
+            setData(remoteRes.data)
+          }
+          commitSyncConfig((prev) => ({
+            ...prev,
+            lastSyncedAt: nowIso,
+            lastRemoteDataSha: remoteRes.sha,
+            lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
+          }))
           setSyncState('synced')
           return
         }
@@ -278,32 +403,24 @@ export function useWorkbench() {
           local.updatedAt !== cfg.lastSyncedDataUpdatedAt &&
           !isDataEffectivelyEmpty(local)
 
-        if (remoteRes.data.updatedAt === local.updatedAt) {
-          const nowIso = new Date().toISOString()
-          setSyncConfig((prev) => ({
-            ...prev,
-            lastSyncedAt: nowIso,
-            lastRemoteDataSha: remoteRes.sha,
-            lastSyncedDataUpdatedAt: local.updatedAt,
-          }))
-          setSyncState('synced')
-          return
-        }
-
         if (localDirty && remoteChangedSinceSync) {
-          setConflict({
+          const c: SyncConflict = {
             localData: local,
             remoteData: remoteRes.data,
             remoteDataSha: remoteRes.sha,
-          })
+          }
+          conflictRef.current = c
+          setConflict(c)
           setSyncState('conflict')
           return
         }
 
-        if (isDataEffectivelyEmpty(local) || remoteRes.data.updatedAt > local.updatedAt) {
+        if (isDataEffectivelyEmpty(local) || !localDirty || remoteRes.data.updatedAt > local.updatedAt) {
+          clearPendingPush()
+          dataRef.current = remoteRes.data
           setData(remoteRes.data)
           const nowIso = new Date().toISOString()
-          setSyncConfig((prev) => ({
+          commitSyncConfig((prev) => ({
             ...prev,
             lastSyncedAt: nowIso,
             lastRemoteDataSha: remoteRes.sha,
@@ -311,7 +428,7 @@ export function useWorkbench() {
           }))
           setSyncState('synced')
         } else {
-          const syncedLocal = await uploadPendingLocalFiles(cfg, local)
+          const syncedLocal = await uploadPendingLocalFiles(cfg, local, false)
           const pushed = await pushRepoWorkbenchData(
             cfg.token,
             cfg.owner,
@@ -321,7 +438,7 @@ export function useWorkbench() {
             remoteRes.sha,
           )
           const nowIso = new Date().toISOString()
-          setSyncConfig((prev) => ({
+          commitSyncConfig((prev) => ({
             ...prev,
             lastSyncedAt: nowIso,
             lastRemoteDataSha: pushed.sha,
@@ -336,51 +453,75 @@ export function useWorkbench() {
         isSyncingRef.current = false
       }
     },
-    [uploadPendingLocalFiles],
+    [clearPendingPush, commitSyncConfig, uploadPendingLocalFiles],
   )
 
-  // Auto-check on mount & window focus
+  // Auto-check ONCE on mount + on window focus/visibility + cross-tab localStorage sync
   useEffect(() => {
     const cfg = syncConfigRef.current
     if (cfg.token && cfg.owner && cfg.repo && cfg.autoSync) {
       void pullFromCloud(true)
     }
 
-    const handleFocus = () => {
+    const triggerFocusPull = () => {
       const current = syncConfigRef.current
       if (!current.token || !current.owner || !current.repo || !current.autoSync) return
-      if (conflict) return
+      if (conflictRef.current || isSyncingRef.current) return
       const now = Date.now()
       if (now - lastFocusCheckRef.current < FOCUS_CHECK_COOLDOWN_MS) return
       lastFocusCheckRef.current = now
       void pullFromCloud(true)
     }
 
-    window.addEventListener('focus', handleFocus)
-    return () => window.removeEventListener('focus', handleFocus)
-  }, [pullFromCloud, conflict])
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerFocusPull()
+      }
+    }
 
-  // Debounced auto-push on local data mutation
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'workbench_repo_sync_v2' && e.newValue) {
+        const freshCfg = loadSyncConfig()
+        syncConfigRef.current = freshCfg
+        setSyncConfig(freshCfg)
+      }
+      if (e.key === 'workbench_data_v1' && e.newValue) {
+        const freshData = loadLocalData()
+        if (freshData.updatedAt !== dataRef.current.updatedAt) {
+          dataRef.current = freshData
+          setData(freshData)
+        }
+      }
+    }
+
+    window.addEventListener('focus', triggerFocusPull)
+    document.addEventListener('visibilitychange', handleVisibility)
+    window.addEventListener('storage', handleStorage)
+    return () => {
+      window.removeEventListener('focus', triggerFocusPull)
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('storage', handleStorage)
+    }
+  }, [pullFromCloud])
+
+  // Debounced auto-push on genuine local data mutation
   useEffect(() => {
     const cfg = syncConfigRef.current
     if (!cfg.token || !cfg.owner || !cfg.repo || !cfg.autoSync) return
-    if (conflict) return
+    if (conflictRef.current) return
     if (data.updatedAt === cfg.lastSyncedDataUpdatedAt) return
     if (data.updatedAt === new Date(0).toISOString()) return
 
-    if (debounceTimerRef.current) {
-      window.clearTimeout(debounceTimerRef.current)
-    }
+    clearPendingPush()
     debounceTimerRef.current = window.setTimeout(() => {
-      void pushToCloud(false)
+      debounceTimerRef.current = null
+      void pushToCloud(false, false)
     }, AUTO_PUSH_DELAY_MS)
 
     return () => {
-      if (debounceTimerRef.current) {
-        window.clearTimeout(debounceTimerRef.current)
-      }
+      clearPendingPush()
     }
-  }, [data.updatedAt, conflict, pushToCloud])
+  }, [data.updatedAt, clearPendingPush, pushToCloud])
 
   /** Connect to Private GitHub Repo */
   const connectRepo = useCallback(
@@ -388,6 +529,7 @@ export function useWorkbench() {
       const token = tokenInput.trim()
       if (!token) throw new Error('请输入 GitHub Fine-grained Personal Access Token')
 
+      clearPendingPush()
       setSyncState('syncing')
       setSyncError(null)
 
@@ -412,16 +554,15 @@ export function useWorkbench() {
         const nowIso = new Date().toISOString()
 
         if (remoteRes.exists) {
-          if (isDataEffectivelyEmpty(local)) {
+          if (isDataEffectivelyEmpty(local) || hasSameContent(local, remoteRes.data)) {
+            dataRef.current = remoteRes.data
             setData(remoteRes.data)
-            const nextCfg: SyncConfig = {
+            commitSyncConfig(() => ({
               ...baseCfg,
               lastSyncedAt: nowIso,
               lastRemoteDataSha: remoteRes.sha,
               lastSyncedDataUpdatedAt: remoteRes.data.updatedAt,
-            }
-            setSyncConfig(nextCfg)
-            saveSyncConfig(nextCfg)
+            }))
             setSyncState('synced')
             return {
               action: 'pulled' as const,
@@ -431,18 +572,18 @@ export function useWorkbench() {
             }
           }
 
-          if (remoteRes.data.updatedAt !== local.updatedAt && !isDataEffectivelyEmpty(remoteRes.data)) {
-            const nextCfg: SyncConfig = {
+          if (!isDataEffectivelyEmpty(remoteRes.data)) {
+            commitSyncConfig(() => ({
               ...baseCfg,
               lastRemoteDataSha: remoteRes.sha,
-            }
-            setSyncConfig(nextCfg)
-            saveSyncConfig(nextCfg)
-            setConflict({
+            }))
+            const c: SyncConflict = {
               localData: local,
               remoteData: remoteRes.data,
               remoteDataSha: remoteRes.sha,
-            })
+            }
+            conflictRef.current = c
+            setConflict(c)
             setSyncState('conflict')
             return {
               action: 'conflict' as const,
@@ -452,7 +593,7 @@ export function useWorkbench() {
             }
           }
 
-          const syncedLocal = await uploadPendingLocalFiles(baseCfg, local)
+          const syncedLocal = await uploadPendingLocalFiles(baseCfg, local, true)
           const payload =
             syncedLocal.updatedAt === new Date(0).toISOString()
               ? { ...syncedLocal, updatedAt: nowIso }
@@ -465,15 +606,14 @@ export function useWorkbench() {
             payload,
             remoteRes.sha,
           )
+          dataRef.current = payload
           setData(payload)
-          const nextCfg: SyncConfig = {
+          commitSyncConfig(() => ({
             ...baseCfg,
             lastSyncedAt: nowIso,
             lastRemoteDataSha: pushed.sha,
             lastSyncedDataUpdatedAt: payload.updatedAt,
-          }
-          setSyncConfig(nextCfg)
-          saveSyncConfig(nextCfg)
+          }))
           setSyncState('synced')
           return {
             action: 'pushed' as const,
@@ -484,7 +624,7 @@ export function useWorkbench() {
         }
 
         // Fresh private repo: upload any staged files + initial data/workbench-data.json
-        const syncedLocal = await uploadPendingLocalFiles(baseCfg, local)
+        const syncedLocal = await uploadPendingLocalFiles(baseCfg, local, true)
         const payload =
           syncedLocal.updatedAt === new Date(0).toISOString()
             ? { ...syncedLocal, updatedAt: nowIso }
@@ -496,15 +636,14 @@ export function useWorkbench() {
           verified.defaultBranch,
           payload,
         )
+        dataRef.current = payload
         setData(payload)
-        const nextCfg: SyncConfig = {
+        commitSyncConfig(() => ({
           ...baseCfg,
           lastSyncedAt: nowIso,
           lastRemoteDataSha: pushed.sha,
           lastSyncedDataUpdatedAt: payload.updatedAt,
-        }
-        setSyncConfig(nextCfg)
-        saveSyncConfig(nextCfg)
+        }))
         setSyncState('synced')
         return {
           action: 'initialized' as const,
@@ -519,51 +658,56 @@ export function useWorkbench() {
         throw new Error(msg)
       }
     },
-    [uploadPendingLocalFiles],
+    [clearPendingPush, commitSyncConfig, uploadPendingLocalFiles],
   )
 
   const disconnectRepo = useCallback(() => {
-    if (debounceTimerRef.current) {
-      window.clearTimeout(debounceTimerRef.current)
-    }
+    clearPendingPush()
     clearSyncConfig()
-    setSyncConfig(createDefaultSyncConfig())
+    const fresh = createDefaultSyncConfig()
+    syncConfigRef.current = fresh
+    setSyncConfig(fresh)
     setSyncState('unconfigured')
     setSyncError(null)
+    conflictRef.current = null
     setConflict(null)
-  }, [])
+  }, [clearPendingPush])
 
-  const toggleAutoSync = useCallback((enabled: boolean) => {
-    setSyncConfig((prev) => {
-      const next = { ...prev, autoSync: enabled }
-      saveSyncConfig(next)
-      return next
-    })
-  }, [])
+  const toggleAutoSync = useCallback(
+    (enabled: boolean) => {
+      commitSyncConfig((prev) => ({ ...prev, autoSync: enabled }))
+    },
+    [commitSyncConfig],
+  )
 
   const resolveConflict = useCallback(
     async (choice: 'use_remote' | 'use_local') => {
-      if (!conflict) return
-      const cfg = syncConfigRef.current
+      const active = conflictRef.current
+      if (!active) return
+
+      clearPendingPush()
+      conflictRef.current = null
+      setConflict(null)
+
       if (choice === 'use_remote') {
-        setData(conflict.remoteData)
         const nowIso = new Date().toISOString()
-        setSyncConfig((prev) => ({
+        dataRef.current = active.remoteData
+        setData(active.remoteData)
+        commitSyncConfig((prev) => ({
           ...prev,
           lastSyncedAt: nowIso,
-          lastRemoteDataSha: conflict.remoteDataSha,
-          lastSyncedDataUpdatedAt: conflict.remoteData.updatedAt,
+          lastRemoteDataSha: active.remoteDataSha,
+          lastSyncedDataUpdatedAt: active.remoteData.updatedAt,
         }))
-        setConflict(null)
         setSyncState('synced')
       } else {
-        setConflict(null)
+        const cfg = syncConfigRef.current
         if (cfg.token && cfg.owner && cfg.repo) {
-          await pushToCloud(true)
+          await pushToCloud(true, true)
         }
       }
     },
-    [conflict, pushToCloud],
+    [clearPendingPush, commitSyncConfig, pushToCloud],
   )
 
   // --- Attachment & File Library Actions ---

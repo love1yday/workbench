@@ -236,6 +236,24 @@ export async function uploadRepoAttachmentFile(
     }),
   })
 
+  // If the exact unique path already exists in the repo (e.g., previous upload succeeded before JSON sync),
+  // fetch its existing SHA and treat it as synced cleanly instead of failing with 422.
+  if (res.status === 422) {
+    const checkRes = await fetch(`${url}?ref=${encodeURIComponent(branch)}`, {
+      headers: buildHeaders(token),
+      cache: 'no-store',
+    })
+    if (checkRes.ok) {
+      const existing = (await checkRes.json()) as { sha?: string; path?: string }
+      if (existing.sha) {
+        return {
+          gitSha: existing.sha,
+          repoPath: existing.path || repoPath,
+        }
+      }
+    }
+  }
+
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res, owner, repo))
   }
