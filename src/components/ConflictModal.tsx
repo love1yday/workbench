@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { AlertTriangle, Download, Laptop, Lock } from 'lucide-react'
 import type { SyncConflict } from '../types'
 import { downloadJsonBackup } from '../utils/storage'
@@ -15,14 +15,29 @@ function formatIsoFull(iso: string): string {
 }
 
 export const ConflictModal: React.FC<ConflictModalProps> = ({ conflict, onResolve }) => {
+  const [resolving, setResolving] = useState(false)
+
   if (!conflict) return null
 
   const { localData, remoteData } = conflict
+
+  const handleChoose = async (choice: 'use_remote' | 'use_local') => {
+    if (resolving) return
+    setResolving(true)
+    try {
+      await onResolve(choice)
+    } finally {
+      setResolving(false)
+    }
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]">
       <div
         id="sync-conflict-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="sync-conflict-modal-title"
         className="surface-card w-full max-w-lg rounded-2xl p-6 shadow-2xl"
       >
         <div className="flex items-start gap-3">
@@ -30,7 +45,10 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({ conflict, onResolv
             <AlertTriangle className="h-5 w-5" />
           </div>
           <div>
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">
+            <h2
+              id="sync-conflict-modal-title"
+              className="text-base font-semibold text-[var(--text-primary)]"
+            >
               检测到本地与私有仓库数据冲突
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
@@ -70,8 +88,9 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({ conflict, onResolv
         <div className="mt-5 flex flex-col gap-2">
           <button
             type="button"
+            disabled={resolving}
             onClick={() => downloadJsonBackup(localData)}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
           >
             <Download className="h-3.5 w-3.5" />
             先下载当前本地 JSON 备份
@@ -81,16 +100,18 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({ conflict, onResolv
             <button
               id="btn-conflict-use-remote"
               type="button"
-              onClick={() => void onResolve('use_remote')}
-              className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-700"
+              disabled={resolving}
+              onClick={() => void handleChoose('use_remote')}
+              className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
             >
               采用云端版本
             </button>
             <button
               id="btn-conflict-use-local"
               type="button"
-              onClick={() => void onResolve('use_local')}
-              className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-700"
+              disabled={resolving}
+              onClick={() => void handleChoose('use_local')}
+              className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
             >
               保留本地并覆盖云端
             </button>

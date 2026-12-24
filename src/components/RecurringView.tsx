@@ -11,6 +11,7 @@ import {
 
 interface RecurringViewProps {
   data: WorkbenchData
+  today?: string
   onAddRule: (input: {
     title: string
     priority: Priority
@@ -25,14 +26,21 @@ interface RecurringViewProps {
   onDeleteRule: (id: string) => void
 }
 
+function parseClampedMonthDay(raw: string): number {
+  const parsed = Number.parseInt(raw.trim(), 10)
+  if (!Number.isFinite(parsed)) return 1
+  return Math.max(1, Math.min(31, Math.trunc(parsed)))
+}
+
 export const RecurringView: React.FC<RecurringViewProps> = ({
   data,
+  today: todayProp,
   onAddRule,
   onTogglePause,
   onSkipDate,
   onDeleteRule,
 }) => {
-  const today = getTodayStr()
+  const today = todayProp || getTodayStr()
   const [title, setTitle] = useState('')
   const [priority, setPriority] = useState<Priority>('medium')
   const [projectId, setProjectId] = useState('')
@@ -40,12 +48,25 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
   const [frequency, setFrequency] = useState<RecurrenceFrequency>('workdays')
   const [weekdays, setWeekdays] = useState<number[]>([5])
   const [monthDayMode, setMonthDayMode] = useState<'day' | 'last'>('day')
-  const [monthDay, setMonthDay] = useState<number>(1)
+  const [monthDayDraft, setMonthDayDraft] = useState<string>('1')
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
 
   const projectMap = useMemo(
     () => new Map(data.projects.map((p) => [p.id, p])),
     [data.projects],
   )
+
+  const effectiveProjectId = projectId && projectMap.has(projectId) ? projectId : ''
+
+  const doneTodayRuleIds = useMemo(() => {
+    const set = new Set<string>()
+    for (const t of data.todos) {
+      if (t.date === today && t.status === 'done' && t.recurringRuleId) {
+        set.add(t.recurringRuleId)
+      }
+    }
+    return set
+  }, [data.todos, today])
 
   const toggleWeekday = (isoDay: number) => {
     setWeekdays((prev) =>
@@ -58,14 +79,20 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
     if (!title.trim()) return
     if (frequency === 'weekly' && weekdays.length === 0) return
 
+    const safeMonthDay = parseClampedMonthDay(monthDayDraft)
+    if (frequency === 'monthly' && monthDayMode === 'day') {
+      setMonthDayDraft(String(safeMonthDay))
+    }
+
     onAddRule({
       title,
       priority,
-      projectId: projectId || undefined,
+      projectId: effectiveProjectId || undefined,
       notes,
       frequency,
       weekdays: frequency === 'weekly' ? weekdays : undefined,
-      monthDay: frequency === 'monthly' ? (monthDayMode === 'last' ? 0 : monthDay) : undefined,
+      monthDay:
+        frequency === 'monthly' ? (monthDayMode === 'last' ? 0 : safeMonthDay) : undefined,
     })
 
     setTitle('')
@@ -113,7 +140,7 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
 
           <select
             aria-label="重复项目标签"
-            value={projectId}
+            value={effectiveProjectId}
             onChange={(e) => setProjectId(e.target.value)}
             className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-secondary)] sm:col-span-3"
           >
@@ -186,13 +213,18 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
               />
               每月第
               <input
-                type="number"
-                min={1}
-                max={31}
-                value={monthDay}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                aria-label="每月第几日"
+                value={monthDayDraft}
                 disabled={monthDayMode !== 'day'}
-                onChange={(e) => setMonthDay(Math.max(1, Math.min(31, Number(e.target.value) || 1)))}
-                className="w-16 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-center text-xs text-[var(--text-primary)] tabular-nums"
+                onChange={(e) => {
+                  const digitsOnly = e.target.value.replace(/[^\d]/g, '').slice(0, 2)
+                  setMonthDayDraft(digitsOnly)
+                }}
+                onBlur={() => setMonthDayDraft(String(parseClampedMonthDay(monthDayDraft)))}
+                className="w-16 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-center text-xs text-[var(--text-primary)] tabular-nums disabled:opacity-50"
               />
               日
             </label>
@@ -244,8 +276,11 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
           <ul className="divide-y divide-[var(--border-hairline)]">
             {data.recurringRules.map((rule) => {
               const proj = rule.projectId ? projectMap.get(rule.projectId) : undefined
+              const projColor = proj ? PROJECT_COLORS[proj.color] || PROJECT_COLORS.slate : null
+              const prioMeta = PRIORITY_META[rule.priority] || PRIORITY_META.medium
               const matchesToday = doesRuleMatchDate(rule, today)
               const skippedToday = rule.skippedDates.includes(today)
+              const doneToday = doneTodayRuleIds.has(rule.id)
 
               return (
                 <li
@@ -265,7 +300,12 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
                           已暂停
                         </span>
                       )}
-                      {skippedToday && (
+                      {doneToday && (
+                        <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                          今日已完成
+                        </span>
+                      )}
+                      {!doneToday && skippedToday && (
                         <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
                           今日已跳过
                         </span>
@@ -278,17 +318,15 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
                       </span>
                       <span>·</span>
                       <span
-                        className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${PRIORITY_META[rule.priority].badge}`}
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${prioMeta.badge}`}
                       >
-                        {PRIORITY_META[rule.priority].short}
+                        {prioMeta.short}
                       </span>
-                      {proj && (
+                      {proj && projColor && (
                         <span
-                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${PROJECT_COLORS[proj.color].badge}`}
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${projColor.badge}`}
                         >
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full ${PROJECT_COLORS[proj.color].dot}`}
-                          />
+                          <span className={`h-1.5 w-1.5 rounded-full ${projColor.dot}`} />
                           {proj.name}
                         </span>
                       )}
@@ -297,7 +335,7 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5 pl-5 sm:pl-0">
-                    {matchesToday && !skippedToday && (
+                    {matchesToday && !skippedToday && !doneToday && (
                       <button
                         type="button"
                         onClick={() => onSkipDate(rule.id, today)}
@@ -326,14 +364,36 @@ export const RecurringView: React.FC<RecurringViewProps> = ({
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => onDeleteRule(rule.id)}
-                      className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
-                      aria-label="删除重复规则"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {confirmDeleteId === rule.id ? (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDeleteRule(rule.id)
+                            setConfirmDeleteId(null)
+                          }}
+                          className="rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
+                        >
+                          确认删除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(rule.id)}
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                        aria-label="删除重复规则"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </li>
               )

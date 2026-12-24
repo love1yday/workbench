@@ -119,9 +119,27 @@ export function getDaysInMonth(year: number, monthIndex0: number): number {
   return new Date(year, monthIndex0 + 1, 0).getDate()
 }
 
+export function isValidDateStr(str: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) return false
+  const d = parseDateStr(str)
+  return !Number.isNaN(d.getTime()) && formatDateStr(d) === str
+}
+
 export function doesRuleMatchDate(rule: RecurringRule, dateStr: string): boolean {
+  if (!isValidDateStr(dateStr)) return false
   if (rule.paused) return false
   if (rule.skippedDates.includes(dateStr)) return false
+
+  let startDate: string | undefined
+  if (rule.startDate && isValidDateStr(rule.startDate)) {
+    startDate = rule.startDate
+  } else if (rule.createdAt) {
+    const created = new Date(rule.createdAt)
+    if (!Number.isNaN(created.getTime())) {
+      startDate = formatDateStr(created)
+    }
+  }
+  if (startDate && dateStr < startDate) return false
 
   const wd = getWeekdayISO(dateStr)
   if (rule.frequency === 'daily') return true
@@ -132,7 +150,11 @@ export function doesRuleMatchDate(rule: RecurringRule, dateStr: string): boolean
   if (rule.frequency === 'monthly') {
     const d = parseDateStr(dateStr)
     const lastDay = getDaysInMonth(d.getFullYear(), d.getMonth())
-    const targetDay = !rule.monthDay || rule.monthDay <= 0 ? lastDay : Math.min(rule.monthDay, lastDay)
+    const rawDay =
+      typeof rule.monthDay === 'number' && Number.isFinite(rule.monthDay)
+        ? Math.trunc(rule.monthDay)
+        : 0
+    const targetDay = rawDay <= 0 ? lastDay : Math.min(rawDay, lastDay)
     return d.getDate() === targetDay
   }
   return false
@@ -140,14 +162,16 @@ export function doesRuleMatchDate(rule: RecurringRule, dateStr: string): boolean
 
 export function formatRelativeTime(iso?: string): string {
   if (!iso) return '从未'
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000))
+  const ts = new Date(iso).getTime()
+  if (!Number.isFinite(ts)) return '未知'
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000))
   if (diffSec < 15) return '刚刚'
   if (diffSec < 60) return `${diffSec} 秒前`
   const diffMin = Math.floor(diffSec / 60)
   if (diffMin < 60) return `${diffMin} 分钟前`
   const diffHr = Math.floor(diffMin / 60)
   if (diffHr < 24) return `${diffHr} 小时前`
-  const d = new Date(iso)
+  const d = new Date(ts)
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
@@ -162,7 +186,12 @@ export function describeRuleFrequency(rule: RecurringRule): string {
       if (days.length === 0) return '每周（未选日期）'
       return `每周 ${days.map((d) => WEEKDAY_LABELS[d]).join('、')}`
     }
-    case 'monthly':
-      return !rule.monthDay || rule.monthDay <= 0 ? '每月最后一天' : `每月 ${rule.monthDay} 日`
+    case 'monthly': {
+      const rawDay =
+        typeof rule.monthDay === 'number' && Number.isFinite(rule.monthDay)
+          ? Math.trunc(rule.monthDay)
+          : 0
+      return rawDay <= 0 ? '每月最后一天' : `每月 ${Math.min(31, rawDay)} 日`
+    }
   }
 }

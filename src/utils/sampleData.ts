@@ -153,8 +153,10 @@ export function createSampleData(): WorkbenchData {
     },
   ]
 
-  const rolloverDates = getRolloverSourceDates(today)
-  const prevWorkday = rolloverDates[0]
+  const prevWorkday = isWorkday(today)
+    ? getRolloverSourceDates(today)[0]
+    : addDays(thisWeek, 4)
+  const prevInThisWeek = prevWorkday >= thisWeek
 
   const todos: TodoItem[] = [
     // Today
@@ -226,7 +228,7 @@ export function createSampleData(): WorkbenchData {
       status: 'done',
       priority: 'high',
       projectId: 'proj_core',
-      weeklyGoalId: 'goal_w0_1',
+      weeklyGoalId: prevInThisWeek ? 'goal_w0_1' : undefined,
       notes: '确认 41% 耗时集中在重复反序列化。',
       subtasks: [],
       attachmentIds: [],
@@ -255,7 +257,7 @@ export function createSampleData(): WorkbenchData {
       status: 'todo',
       priority: 'medium',
       projectId: 'proj_doc',
-      weeklyGoalId: 'goal_w0_3',
+      weeklyGoalId: prevInThisWeek ? 'goal_w0_3' : undefined,
       notes: '昨日会议拉长未及收尾，可一键顺延至今日。',
       subtasks: [],
       attachmentIds: [],
@@ -318,6 +320,7 @@ export function createSampleData(): WorkbenchData {
       paused: false,
       skippedDates: [],
       materializedDates: [today],
+      startDate: today,
       createdAt: nowIso,
     },
     {
@@ -331,6 +334,7 @@ export function createSampleData(): WorkbenchData {
       paused: false,
       skippedDates: [],
       materializedDates: [],
+      startDate: today,
       createdAt: nowIso,
     },
     {
@@ -344,6 +348,7 @@ export function createSampleData(): WorkbenchData {
       paused: false,
       skippedDates: [],
       materializedDates: [],
+      startDate: today,
       createdAt: nowIso,
     },
   ]

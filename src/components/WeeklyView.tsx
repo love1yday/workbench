@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
@@ -11,6 +11,7 @@ import {
   Eye,
   FileText,
   Link2,
+  Loader2,
   Paperclip,
   PenLine,
   Plus,
@@ -35,12 +36,14 @@ import {
   getTodayStr,
   getWeekStart,
 } from '../utils/dates'
+import { triggerBlobDownload } from '../utils/fileHelpers'
 import { AttachmentSection } from './AttachmentSection'
 import { MarkdownView } from './MarkdownView'
 import { MiniCalendarPicker } from './MiniCalendarPicker'
 
 interface WeeklyViewProps {
   data: WorkbenchData
+  today?: string
   weekStart: string
   onSelectWeekStart: (weekStart: string) => void
   onAddGoal: (input: {
@@ -68,6 +71,11 @@ interface WeeklyViewProps {
     weekStart: string,
     patch: Partial<{ highlights: string; blockers: string; nextWeekFocus: string }>,
   ) => void
+  onUpdateRetroField?: (
+    weekStart: string,
+    field: 'highlights' | 'blockers' | 'nextWeekFocus',
+    updater: (prevVal: string) => string,
+  ) => void
   onUploadFile: (
     file: File,
     opts?: {
@@ -91,6 +99,7 @@ interface WeeklyViewProps {
 
 export const WeeklyView: React.FC<WeeklyViewProps> = ({
   data,
+  today: todayProp,
   weekStart,
   onSelectWeekStart,
   onAddGoal,
@@ -102,6 +111,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
   onAddLinkedTodo,
   onToggleTodoDone,
   onSaveRetro,
+  onUpdateRetroField,
   onUploadFile,
   onAddExternalLink,
   onLinkAttachmentToGoal,
@@ -109,7 +119,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
   onPreviewAttachment,
   onResolveBlob,
 }) => {
-  const today = getTodayStr()
+  const today = todayProp || getTodayStr()
   const thisWeekStart = getWeekStart(today)
   const isCurrentWeek = weekStart === thisWeekStart
   const iso = getISOWeekNumber(weekStart)
@@ -120,19 +130,44 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
   const [progressMode, setProgressMode] = useState<GoalProgressMode>('auto')
 
   const [expandedGoalId, setExpandedGoalId] = useState<string | null>(null)
+  const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(null)
   const [milestoneDrafts, setMilestoneDrafts] = useState<Record<string, string>>({})
   const [todoDrafts, setTodoDrafts] = useState<Record<string, string>>({})
 
   const [retroPreview, setRetroPreview] = useState(false)
+  const [retroUploading, setRetroUploading] = useState(false)
   const [retroUploadError, setRetroUploadError] = useState<string | null>(null)
+  const retroUploadingRef = useRef(false)
+
   const [reportModalOpen, setReportModalOpen] = useState(false)
   const [reportPreviewMode, setReportPreviewMode] = useState<'raw' | 'preview'>('raw')
-  const [copiedReport, setCopiedReport] = useState(false)
+  const [copiedWeek, setCopiedWeek] = useState<string | null>(null)
+  const [copyError, setCopyError] = useState<string | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
+
+  const copiedReport = copiedWeek === weekStart
+
+  const clearCopyTimer = () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+  }
+
+  const closeReportModal = () => {
+    clearCopyTimer()
+    setCopiedWeek(null)
+    setCopyError(null)
+    setReportModalOpen(false)
+  }
 
   const projectMap = useMemo(
     () => new Map(data.projects.map((p) => [p.id, p])),
     [data.projects],
   )
+
+  // Derive valid projectId so deleted projects never leave a dangling projectId on new goals
+  const effectiveProjectId = projectId && projectMap.has(projectId) ? projectId : ''
 
   const weekGoals = useMemo(
     () => data.weeklyGoals.filter((g) => g.weekStart === weekStart),
@@ -148,18 +183,48 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
     [data.weeklyGoals, data.todos, weekStart],
   )
 
-  const retro = data.weeklyRetros[weekStart] || {
-    weekStart,
-    highlights: '',
-    blockers: '',
-    nextWeekFocus: '',
-    updatedAt: '',
-  }
+  const retro = useMemo(
+    () =>
+      data.weeklyRetros[weekStart] || {
+        weekStart,
+        highlights: '',
+        blockers: '',
+        nextWeekFocus: '',
+        updatedAt: '',
+      },
+    [data.weeklyRetros, weekStart],
+  )
+  const retroRef = useRef(retro)
+  useEffect(() => {
+    retroRef.current = retro
+  }, [retro])
 
   const markdownReport = useMemo(
     () => (reportModalOpen ? generateWeeklyMarkdownReport(data, weekStart) : ''),
     [reportModalOpen, data, weekStart],
   )
+
+  // Close report modal on Escape
+  useEffect(() => {
+    if (!reportModalOpen) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeReportModal()
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [reportModalOpen])
+
+  // Clean up clipboard feedback timer on unmount
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
 
   const handleRetroPaste = async (
     field: 'highlights' | 'blockers' | 'nextWeekFocus',
@@ -175,30 +240,58 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
     if (files.length === 0) return
 
     e.preventDefault()
+    if (retroUploadingRef.current) {
+      setRetroUploadError('正在上传上一批复盘附件，请稍候完成后再粘贴。')
+      return
+    }
+
+    retroUploadingRef.current = true
+    setRetroUploading(true)
     setRetroUploadError(null)
+    const targetWeekStart = weekStart
+    const uploadDate = isCurrentWeek ? today : weekStart
+    const snippets: string[] = []
+    const errors: string[] = []
+
     try {
-      const snippets: string[] = []
       for (const file of files) {
-        const named =
-          file.name && file.name !== 'image.png'
-            ? file
-            : new File(
-                [file],
-                `复盘截图-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.png`,
-                { type: file.type || 'image/png' },
-              )
-        const att = await onUploadFile(named, { date: isCurrentWeek ? today : weekStart })
-        snippets.push(
-          att.category === 'image'
-            ? `![${att.name}](wb-file://${att.id})`
-            : `[${att.name}](wb-file://${att.id})`,
-        )
+        try {
+          const named =
+            file.name && file.name !== 'image.png'
+              ? file
+              : new File(
+                  [file],
+                  `复盘截图-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.png`,
+                  { type: file.type || 'image/png' },
+                )
+          const att = await onUploadFile(named, { date: uploadDate })
+          snippets.push(
+            att.category === 'image'
+              ? `![${att.name}](wb-file://${att.id})`
+              : `[${att.name}](wb-file://${att.id})`,
+          )
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : `${file.name || '剪贴板文件'} 上传失败`)
+        }
       }
-      const cur = retro[field]
-      const next = cur.trim() ? `${cur.trimEnd()}\n${snippets.join('\n')}` : snippets.join('\n')
-      onSaveRetro(weekStart, { [field]: next })
-    } catch (err) {
-      setRetroUploadError(err instanceof Error ? err.message : '粘贴文件失败')
+
+      if (snippets.length > 0) {
+        const insertion = snippets.join('\n')
+        const appendFn = (prevVal: string) =>
+          prevVal.trim() ? `${prevVal.trimEnd()}\n${insertion}` : insertion
+        if (onUpdateRetroField) {
+          onUpdateRetroField(targetWeekStart, field, appendFn)
+        } else {
+          onSaveRetro(targetWeekStart, { [field]: appendFn(retroRef.current[field]) })
+        }
+      }
+
+      if (errors.length > 0) {
+        setRetroUploadError(errors.join('；'))
+      }
+    } finally {
+      retroUploadingRef.current = false
+      setRetroUploading(false)
     }
   }
 
@@ -209,32 +302,30 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
       weekStart,
       title,
       priority,
-      projectId: projectId || undefined,
+      projectId: effectiveProjectId || undefined,
       progressMode,
     })
     setTitle('')
   }
 
   const handleCopyReport = async () => {
+    setCopyError(null)
     try {
       await navigator.clipboard.writeText(markdownReport)
-      setCopiedReport(true)
-      window.setTimeout(() => setCopiedReport(false), 2000)
+      setCopiedWeek(weekStart)
+      clearCopyTimer()
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedWeek(null)
+        copyTimerRef.current = null
+      }, 2000)
     } catch {
-      // Fallback
+      setCopyError('复制失败（浏览器拒绝了剪贴板权限），请手动复制下方内容或点击「下载 .md」。')
     }
   }
 
   const handleDownloadReport = () => {
     const blob = new Blob([markdownReport], { type: 'text/markdown;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `weekly-report-${iso.year}-W${String(iso.week).padStart(2, '0')}.md`
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    triggerBlobDownload(blob, `weekly-report-${iso.year}-W${String(iso.week).padStart(2, '0')}.md`)
   }
 
   return (
@@ -310,6 +401,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
             id="btn-week-picker"
             mode="week"
             value={weekStart}
+            today={today}
             triggerLabel={`第${iso.week}周 · 日历选周`}
             onChange={onSelectWeekStart}
             data={data}
@@ -394,7 +486,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
               {data.projects.length > 0 && (
                 <select
                   aria-label="目标项目标签"
-                  value={projectId}
+                  value={effectiveProjectId}
                   onChange={(e) => setProjectId(e.target.value)}
                   className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-secondary)]"
                 >
@@ -422,6 +514,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                   .filter((t) => t.weeklyGoalId === goal.id)
                   .sort((a, b) => a.date.localeCompare(b.date))
                 const expanded = expandedGoalId === goal.id
+                const confirmingDelete = confirmDeleteGoalId === goal.id
                 const msDraft = milestoneDrafts[goal.id] || ''
                 const tdDraft = todoDrafts[goal.id] || ''
                 const attCount = (goal.attachmentIds || []).length
@@ -497,14 +590,36 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                           >
                             {prog.percent}%
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteGoal(goal.id)}
-                            className="rounded-md p-1 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
-                            aria-label="删除目标"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          {!confirmingDelete ? (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteGoalId(goal.id)}
+                              className="rounded-md p-1 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                              aria-label="删除目标"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteGoalId(null)
+                                  onDeleteGoal(goal.id)
+                                }}
+                                className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-rose-700"
+                              >
+                                删除
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteGoalId(null)}
+                                className="rounded-md border border-[var(--border-hairline)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -627,6 +742,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                                 }))
                               }
                               onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                                 if (e.key === 'Enter' && msDraft.trim()) {
                                   e.preventDefault()
                                   onAddMilestone(goal.id, msDraft)
@@ -697,6 +813,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                                 setTodoDrafts((prev) => ({ ...prev, [goal.id]: e.target.value }))
                               }
                               onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                                 if (e.key === 'Enter' && tdDraft.trim()) {
                                   e.preventDefault()
                                   onAddLinkedTodo({
@@ -777,7 +894,15 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
           <div className="surface-card rounded-xl p-5">
             <div className="mb-4 flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <h2 className="text-sm font-semibold text-[var(--text-primary)]">本周结构化复盘</h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold text-[var(--text-primary)]">本周结构化复盘</h2>
+                  {retroUploading && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300">
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      上传中…
+                    </span>
+                  )}
+                </div>
                 <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
                   支持 Markdown 与 <code>Ctrl+V</code> 粘贴截图，生成周报时自动并入。
                 </p>
@@ -813,9 +938,17 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
             {retroUploadError && (
               <div
                 role="alert"
-                className="mb-3 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+                className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
               >
-                {retroUploadError}
+                <span>{retroUploadError}</span>
+                <button
+                  type="button"
+                  onClick={() => setRetroUploadError(null)}
+                  aria-label="关闭上传错误提示"
+                  className="rounded p-0.5 hover:bg-amber-500/15"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
             )}
 
@@ -923,16 +1056,22 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
       {reportModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
-          onClick={() => setReportModalOpen(false)}
+          onClick={closeReportModal}
         >
           <div
             id="weekly-report-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="weekly-report-modal-title"
             className="surface-card flex max-h-[88vh] w-full max-w-2xl flex-col rounded-2xl shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-6 py-4">
               <div>
-                <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                <h2
+                  id="weekly-report-modal-title"
+                  className="text-base font-semibold text-[var(--text-primary)]"
+                >
                   Markdown 周报已生成
                 </h2>
                 <p className="text-xs text-[var(--text-muted)]">
@@ -941,7 +1080,7 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setReportModalOpen(false)}
+                onClick={closeReportModal}
                 className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
                 aria-label="关闭周报窗口"
               >
@@ -997,6 +1136,15 @@ export const WeeklyView: React.FC<WeeklyViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {copyError && (
+              <div
+                role="alert"
+                className="border-b border-amber-500/25 bg-amber-500/10 px-6 py-2 text-xs text-amber-700 dark:text-amber-300"
+              >
+                {copyError}
+              </div>
+            )}
 
             <div className="flex-1 overflow-y-auto p-6">
               {reportPreviewMode === 'raw' ? (

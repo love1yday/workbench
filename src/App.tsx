@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   BarChart3,
@@ -12,6 +12,7 @@ import {
   Repeat,
   Sun,
   Target,
+  X,
 } from 'lucide-react'
 import { AnalyticsView } from './components/AnalyticsView'
 import { ConflictModal } from './components/ConflictModal'
@@ -43,6 +44,8 @@ const NAV_ITEMS: Array<{
 
 export function App() {
   const wb = useWorkbench()
+  const [today, setToday] = useState<string>(() => getTodayStr())
+  const [, setClockTick] = useState(0)
   const [activeTab, setActiveTab] = useState<ActiveTab>('today')
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayStr())
   const [selectedWeekStart, setSelectedWeekStart] = useState<string>(() =>
@@ -52,7 +55,65 @@ export function App() {
   const [syncModalOpen, setSyncModalOpen] = useState(false)
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null)
 
-  const today = getTodayStr()
+  // Keep `today` fresh across midnight and tab wake-ups
+  useEffect(() => {
+    const checkDateChange = () => {
+      const current = getTodayStr()
+      setToday((prev) => {
+        if (prev !== current) {
+          setSelectedDate((sel) => (sel === prev ? current : sel))
+          setSelectedWeekStart((ws) => (ws === getWeekStart(prev) ? getWeekStart(current) : ws))
+          return current
+        }
+        return prev
+      })
+    }
+
+    const scheduleMidnight = (): number => {
+      const now = new Date()
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        1,
+      )
+      const delay = Math.max(1000, nextMidnight.getTime() - now.getTime())
+      return window.setTimeout(() => {
+        checkDateChange()
+        timerId = scheduleMidnight()
+      }, delay)
+    }
+
+    let timerId = scheduleMidnight()
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkDateChange()
+        setClockTick((t) => t + 1)
+      }
+    }
+    const handleFocus = () => {
+      checkDateChange()
+      setClockTick((t) => t + 1)
+    }
+
+    window.addEventListener('focus', handleFocus)
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    return () => {
+      window.clearTimeout(timerId)
+      window.removeEventListener('focus', handleFocus)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [])
+
+  // Lightweight 30s tick so relative sync timestamp ("已同步 · 刚刚") stays fresh
+  useEffect(() => {
+    const id = window.setInterval(() => setClockTick((t) => t + 1), 30_000)
+    return () => window.clearInterval(id)
+  }, [])
+
   const isRepoConnected = Boolean(wb.syncConfig.token && wb.syncConfig.owner && wb.syncConfig.repo)
 
   const todayPendingCount = useMemo(
@@ -73,7 +134,8 @@ export function App() {
     saveTheme(next)
   }
 
-  const syncBadge = useMemo(() => {
+  // Computed per render so 30s clockTick always refreshes relative time text
+  const syncBadge = (() => {
     switch (wb.syncState) {
       case 'syncing':
         return {
@@ -118,14 +180,14 @@ export function App() {
           spin: false,
         }
     }
-  }, [wb.syncState, wb.syncConfig.lastSyncedAt])
+  })()
 
   const SyncIcon = syncBadge.icon
 
-  // Keep live preview attachment synced if metadata updates
+  // Keep live preview attachment synced if metadata updates, and close automatically if deleted
   const livePreviewAttachment = useMemo(() => {
     if (!previewAttachment) return null
-    return wb.data.attachments.find((a) => a.id === previewAttachment.id) || previewAttachment
+    return wb.data.attachments.find((a) => a.id === previewAttachment.id) ?? null
   }, [previewAttachment, wb.data.attachments])
 
   return (
@@ -250,9 +312,30 @@ export function App() {
       {/* Main Content Area */}
       <main className="flex-1 overflow-y-auto px-4 pt-6 pb-24 sm:px-8 md:py-8">
         <div className="mx-auto max-w-6xl">
+          {wb.storageError && (
+            <div
+              role="alert"
+              className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{wb.storageError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={wb.dismissStorageError}
+                aria-label="关闭存储警告"
+                className="shrink-0 rounded-md p-1 hover:bg-amber-500/15"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {activeTab === 'today' && (
             <TodayView
               data={wb.data}
+              today={today}
               isEmpty={wb.isEmpty}
               selectedDate={selectedDate}
               onSelectDate={setSelectedDate}
@@ -271,6 +354,7 @@ export function App() {
               onRollover={wb.rolloverTodos}
               onDismissRollover={wb.dismissRolloverForDate}
               onSaveDailyNote={wb.saveDailyNote}
+              onUpdateDailyNote={wb.updateDailyNote}
               onLoadSample={wb.loadSampleDataset}
               onMaterializeRecurring={wb.materializeRecurringForDate}
               onUploadFile={wb.uploadFileAttachment}
@@ -285,6 +369,7 @@ export function App() {
           {activeTab === 'weekly' && (
             <WeeklyView
               data={wb.data}
+              today={today}
               weekStart={selectedWeekStart}
               onSelectWeekStart={setSelectedWeekStart}
               onAddGoal={wb.addWeeklyGoal}
@@ -296,6 +381,7 @@ export function App() {
               onAddLinkedTodo={wb.addTodo}
               onToggleTodoDone={wb.toggleTodoDone}
               onSaveRetro={wb.saveWeeklyRetro}
+              onUpdateRetroField={wb.updateWeeklyRetroField}
               onUploadFile={wb.uploadFileAttachment}
               onAddExternalLink={wb.addExternalLinkAttachment}
               onLinkAttachmentToGoal={wb.linkAttachmentToGoal}
@@ -308,7 +394,10 @@ export function App() {
           {activeTab === 'files' && (
             <FilesView
               data={wb.data}
+              today={today}
               isRepoConnected={isRepoConnected}
+              syncState={wb.syncState}
+              syncError={wb.syncError}
               onUploadFile={wb.uploadFileAttachment}
               onAddExternalLink={wb.addExternalLinkAttachment}
               onUpdateAttachment={wb.updateAttachment}
@@ -324,6 +413,7 @@ export function App() {
           {activeTab === 'analytics' && (
             <AnalyticsView
               data={wb.data}
+              today={today}
               onJumpToDate={(dateStr) => {
                 setSelectedDate(dateStr)
                 setActiveTab('today')
@@ -334,6 +424,7 @@ export function App() {
           {activeTab === 'recurring' && (
             <RecurringView
               data={wb.data}
+              today={today}
               onAddRule={wb.addRecurringRule}
               onTogglePause={wb.toggleRecurringPause}
               onSkipDate={wb.skipRecurringOnDate}
@@ -378,35 +469,42 @@ export function App() {
         })}
       </nav>
 
-      {/* Sync Settings & Backup Modal */}
-      <SyncSettingsModal
-        open={syncModalOpen}
-        onClose={() => setSyncModalOpen(false)}
-        data={wb.data}
-        syncConfig={wb.syncConfig}
-        syncState={wb.syncState}
-        syncError={wb.syncError}
-        onConnect={wb.connectRepo}
-        onDisconnect={wb.disconnectRepo}
-        onToggleAutoSync={wb.toggleAutoSync}
-        onPull={() => wb.pullFromCloud(false)}
-        onPush={() => wb.pushToCloud(false, true)}
-        onImportJson={wb.importJsonData}
-        onLoadSample={wb.loadSampleDataset}
-        onClearAll={wb.clearAllData}
-      />
+      {/* Sync Settings & Backup Modal (conditionally mounted for fresh state on open) */}
+      {syncModalOpen && (
+        <SyncSettingsModal
+          open={syncModalOpen}
+          onClose={() => setSyncModalOpen(false)}
+          data={wb.data}
+          syncConfig={wb.syncConfig}
+          syncState={wb.syncState}
+          syncError={wb.syncError}
+          onConnect={wb.connectRepo}
+          onDisconnect={wb.disconnectRepo}
+          onToggleAutoSync={wb.toggleAutoSync}
+          onPull={() => wb.pullFromCloud(false)}
+          onPush={() => wb.pushToCloud(false, true)}
+          onImportJson={wb.importJsonData}
+          onLoadSample={wb.loadSampleDataset}
+          onClearAll={wb.clearAllData}
+        />
+      )}
 
-      {/* Global Private File Preview Modal */}
-      <FilePreviewModal
-        attachment={livePreviewAttachment}
-        project={
-          livePreviewAttachment?.projectId
-            ? projectMap.get(livePreviewAttachment.projectId)
-            : undefined
-        }
-        onClose={() => setPreviewAttachment(null)}
-        resolveBlob={wb.resolveAttachmentBlob}
-      />
+      {/* Global Private File Preview Modal (keyed by attachment id for fresh state & clean blob lifecycle) */}
+      {livePreviewAttachment && (
+        <FilePreviewModal
+          key={livePreviewAttachment.id}
+          attachment={livePreviewAttachment}
+          project={
+            livePreviewAttachment.projectId
+              ? projectMap.get(livePreviewAttachment.projectId)
+              : undefined
+          }
+          attachments={wb.data.attachments}
+          onPreviewAttachment={setPreviewAttachment}
+          onClose={() => setPreviewAttachment(null)}
+          resolveBlob={wb.resolveAttachmentBlob}
+        />
+      )}
 
       {/* Conflict Resolution Modal */}
       <ConflictModal conflict={wb.conflict} onResolve={wb.resolveConflict} />

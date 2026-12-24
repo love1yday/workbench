@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Cloud,
   Download,
   ExternalLink,
@@ -17,15 +18,25 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react'
-import type { AttachmentCategory, AttachmentItem, WorkbenchData } from '../types'
+import type { AttachmentCategory, AttachmentItem, SyncState, WorkbenchData } from '../types'
 import { PROJECT_COLORS } from '../utils/colors'
-import { CATEGORY_LABELS, formatFileSize, triggerBlobDownload } from '../utils/fileHelpers'
+import {
+  CATEGORY_LABELS,
+  formatFileSize,
+  isSafeHttpUrl,
+  normalizeSafeHttpUrl,
+  triggerBlobDownload,
+} from '../utils/fileHelpers'
 import { getTodayStr } from '../utils/dates'
 
 interface FilesViewProps {
   data: WorkbenchData
+  today?: string
   isRepoConnected: boolean
+  syncState?: SyncState
+  syncError?: string | null
   onUploadFile: (
     file: File,
     opts?: { date?: string; projectId?: string; notes?: string },
@@ -78,7 +89,10 @@ function getIcon(category: AttachmentCategory) {
 
 export const FilesView: React.FC<FilesViewProps> = ({
   data,
+  today: todayProp,
   isRepoConnected,
+  syncState,
+  syncError,
   onUploadFile,
   onAddExternalLink,
   onUpdateAttachment,
@@ -89,28 +103,38 @@ export const FilesView: React.FC<FilesViewProps> = ({
   onSyncNow,
   onOpenSyncSettings,
 }) => {
+  const today = todayProp || getTodayStr()
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const uploadingRef = useRef(false)
   const [dragging, setDragging] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
   const [uploadProjectId, setUploadProjectId] = useState('')
 
   const [showLinkForm, setShowLinkForm] = useState(false)
   const [linkName, setLinkName] = useState('')
   const [linkUrl, setLinkUrl] = useState('')
   const [linkNotes, setLinkNotes] = useState('')
+  const [linkError, setLinkError] = useState<string | null>(null)
 
   const [query, setQuery] = useState('')
   const [categoryFilter, setCategoryFilter] = useState<'all' | AttachmentCategory>('all')
   const [projectFilter, setProjectFilter] = useState('all')
   const [syncFilter, setSyncFilter] = useState<'all' | 'synced' | 'local_only'>('all')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
-  const [downloadingId, setDownloadingId] = useState<string | null>(null)
+  const [downloadingIds, setDownloadingIds] = useState<Set<string>>(() => new Set())
 
   const projectMap = useMemo(
     () => new Map(data.projects.map((p) => [p.id, p])),
     [data.projects],
   )
+
+  // Derive valid project selections so deleting projects never traps the filter or attaches dangling IDs
+  const effectiveProjectFilter =
+    projectFilter === 'all' || projectMap.has(projectFilter) ? projectFilter : 'all'
+  const effectiveUploadProjectId =
+    uploadProjectId && projectMap.has(uploadProjectId) ? uploadProjectId : ''
 
   // Compute reference counts across todos, goals, and notes
   const refCounts = useMemo(() => {
@@ -127,13 +151,13 @@ export const FilesView: React.FC<FilesViewProps> = ({
       for (const aid of g.attachmentIds || []) bump(aid, 'goals')
     }
     for (const note of Object.values(data.dailyNotes)) {
-      for (const m of note.content.matchAll(/wb-file:\/\/([^)\s]+)/g)) {
+      for (const m of note.content.matchAll(/wb-file:\/\/([^)\s]+)/gi)) {
         bump(m[1], 'notes')
       }
     }
     for (const retro of Object.values(data.weeklyRetros)) {
       const joined = `${retro.highlights}\n${retro.blockers}\n${retro.nextWeekFocus}`
-      for (const m of joined.matchAll(/wb-file:\/\/([^)\s]+)/g)) {
+      for (const m of joined.matchAll(/wb-file:\/\/([^)\s]+)/gi)) {
         bump(m[1], 'notes')
       }
     }
@@ -144,7 +168,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
     const q = query.trim().toLowerCase()
     return data.attachments.filter((item) => {
       if (categoryFilter !== 'all' && item.category !== categoryFilter) return false
-      if (projectFilter !== 'all' && item.projectId !== projectFilter) return false
+      if (effectiveProjectFilter !== 'all' && item.projectId !== effectiveProjectFilter) return false
       if (syncFilter === 'synced' && item.syncStatus !== 'synced') return false
       if (syncFilter === 'local_only' && item.syncStatus === 'synced') return false
       if (q) {
@@ -155,7 +179,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
       }
       return true
     })
-  }, [data.attachments, categoryFilter, projectFilter, syncFilter, query])
+  }, [data.attachments, categoryFilter, effectiveProjectFilter, syncFilter, query])
 
   const totalBytes = useMemo(
     () => data.attachments.reduce((acc, a) => acc + (a.kind === 'file' ? a.size : 0), 0),
@@ -172,6 +196,11 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const handleUploadFiles = async (fileList: FileList | File[]) => {
     const arr = Array.from(fileList)
     if (arr.length === 0) return
+    if (uploadingRef.current) {
+      setUploadError('当前正在处理上一批文件上传，请稍候完成后再试。')
+      return
+    }
+    uploadingRef.current = true
     setUploadError(null)
     setUploading(true)
     const errors: string[] = []
@@ -179,8 +208,8 @@ export const FilesView: React.FC<FilesViewProps> = ({
       for (const file of arr) {
         try {
           await onUploadFile(file, {
-            date: getTodayStr(),
-            projectId: uploadProjectId || undefined,
+            date: today,
+            projectId: effectiveUploadProjectId || undefined,
           })
         } catch (err) {
           errors.push(err instanceof Error ? err.message : `${file.name} 上传失败`)
@@ -190,6 +219,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
         setUploadError(errors.join('；'))
       }
     } finally {
+      uploadingRef.current = false
       setUploading(false)
     }
   }
@@ -197,6 +227,10 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
     setDragging(false)
+    if (uploadingRef.current) {
+      setUploadError('当前正在处理上一批文件上传，请稍候完成后再拖入。')
+      return
+    }
     if (e.dataTransfer.files?.length) {
       void handleUploadFiles(e.dataTransfer.files)
     }
@@ -204,32 +238,58 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
   const handleAddLink = (e: React.FormEvent) => {
     e.preventDefault()
-    if (!linkName.trim() || !linkUrl.trim()) return
-    onAddExternalLink({
-      name: linkName,
-      url: linkUrl,
-      date: getTodayStr(),
-      projectId: uploadProjectId || undefined,
+    setLinkError(null)
+    const cleanName = linkName.trim()
+    const normalizedUrl = normalizeSafeHttpUrl(linkUrl)
+    if (!cleanName) {
+      setLinkError('请输入外链名称')
+      return
+    }
+    if (!normalizedUrl) {
+      setLinkError('请输入有效的 http:// 或 https:// 网址（不支持 javascript:、file: 等非网页协议）')
+      return
+    }
+    const created = onAddExternalLink({
+      name: cleanName,
+      url: normalizedUrl,
+      date: today,
+      projectId: effectiveUploadProjectId || undefined,
       notes: linkNotes,
     })
+    if (!created) {
+      setLinkError('外链保存失败，请检查网址格式后重试')
+      return
+    }
     setLinkName('')
     setLinkUrl('')
     setLinkNotes('')
+    setLinkError(null)
     setShowLinkForm(false)
   }
 
   const handleDownload = async (item: AttachmentItem) => {
-    setDownloadingId(item.id)
-    setUploadError(null)
+    if (downloadingIds.has(item.id)) return
+    setDownloadingIds((prev) => {
+      const next = new Set(prev)
+      next.add(item.id)
+      return next
+    })
+    setDownloadError(null)
     try {
       const blob = await onResolveBlob(item)
       triggerBlobDownload(blob, item.name)
     } catch (err) {
-      setUploadError(err instanceof Error ? err.message : '下载失败')
+      setDownloadError(err instanceof Error ? err.message : `下载「${item.name}」失败`)
     } finally {
-      setDownloadingId(null)
+      setDownloadingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(item.id)
+        return next
+      })
     }
   }
+
+  const isSyncing = syncState === 'syncing'
 
   return (
     <div className="space-y-6">
@@ -266,23 +326,51 @@ export const FilesView: React.FC<FilesViewProps> = ({
           {pendingCount > 0 && (
             <button
               type="button"
+              disabled={isRepoConnected && isSyncing}
               onClick={() => (isRepoConnected ? void onSyncNow() : onOpenSyncSettings())}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 hover:bg-amber-500/15 disabled:opacity-60 dark:text-amber-300"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              {isRepoConnected ? `同步 ${pendingCount} 个待传文件` : `${pendingCount} 个待同步 · 去配置`}
+              <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              {!isRepoConnected
+                ? `${pendingCount} 个待同步 · 去配置`
+                : isSyncing
+                  ? '正在同步文件…'
+                  : `同步 ${pendingCount} 个待传文件`}
             </button>
           )}
         </div>
       </header>
 
+      {syncError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>同步异常：{syncError}</span>
+          </span>
+          <button
+            type="button"
+            onClick={onOpenSyncSettings}
+            className="shrink-0 font-medium underline"
+          >
+            查看同步设置
+          </button>
+        </div>
+      )}
+
       {/* Drag & Drop Upload Zone + External Link Option */}
       <section
         onDragOver={(e) => {
           e.preventDefault()
-          setDragging(true)
+          if (!uploadingRef.current) setDragging(true)
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragging(false)
+          }
+        }}
         onDrop={handleDrop}
         className={`surface-card rounded-xl p-5 transition-colors ${
           dragging ? 'border-blue-500 bg-blue-500/[0.05]' : ''
@@ -307,7 +395,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
             {data.projects.length > 0 && (
               <select
                 aria-label="默认归属项目"
-                value={uploadProjectId}
+                value={effectiveUploadProjectId}
                 onChange={(e) => setUploadProjectId(e.target.value)}
                 className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs text-[var(--text-secondary)]"
               >
@@ -334,7 +422,10 @@ export const FilesView: React.FC<FilesViewProps> = ({
             <button
               id="btn-files-add-link"
               type="button"
-              onClick={() => setShowLinkForm((v) => !v)}
+              onClick={() => {
+                setShowLinkForm((v) => !v)
+                setLinkError(null)
+              }}
               className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
             >
               <Link2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -375,42 +466,59 @@ export const FilesView: React.FC<FilesViewProps> = ({
         )}
 
         {showLinkForm && (
-          <form
-            onSubmit={handleAddLink}
-            className="mt-4 grid grid-cols-1 gap-2.5 border-t border-[var(--border-hairline)] pt-4 sm:grid-cols-12"
-          >
-            <input
-              id="input-link-name"
-              type="text"
-              value={linkName}
-              onChange={(e) => setLinkName(e.target.value)}
-              placeholder="外链名称（例如：实验数据集压缩包 2.4GB）"
-              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-4"
-            />
-            <input
-              id="input-link-url"
-              type="url"
-              value={linkUrl}
-              onChange={(e) => setLinkUrl(e.target.value)}
-              placeholder="https://... 网盘 / 飞书 / Google Drive 链接"
-              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-4"
-            />
-            <input
-              type="text"
-              value={linkNotes}
-              onChange={(e) => setLinkNotes(e.target.value)}
-              placeholder="简短备注（可选）"
-              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-2"
-            />
-            <button
-              id="btn-submit-external-link"
-              type="submit"
-              disabled={!linkName.trim() || !linkUrl.trim()}
-              className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40 sm:col-span-2"
+          <div className="mt-4 space-y-2 border-t border-[var(--border-hairline)] pt-4">
+            <form
+              onSubmit={handleAddLink}
+              className="grid grid-cols-1 gap-2.5 sm:grid-cols-12"
             >
-              保存外链
-            </button>
-          </form>
+              <input
+                id="input-link-name"
+                type="text"
+                value={linkName}
+                onChange={(e) => {
+                  setLinkName(e.target.value)
+                  if (linkError) setLinkError(null)
+                }}
+                placeholder="外链名称（例如：实验数据集压缩包 2.4GB）"
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-4"
+              />
+              <input
+                id="input-link-url"
+                type="text"
+                inputMode="url"
+                value={linkUrl}
+                onChange={(e) => {
+                  setLinkUrl(e.target.value)
+                  if (linkError) setLinkError(null)
+                }}
+                placeholder="https://... 或域名（如 drive.google.com/...）"
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-4"
+              />
+              <input
+                type="text"
+                value={linkNotes}
+                onChange={(e) => setLinkNotes(e.target.value)}
+                placeholder="简短备注（可选）"
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-2"
+              />
+              <button
+                id="btn-submit-external-link"
+                type="submit"
+                disabled={!linkName.trim() || !linkUrl.trim()}
+                className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40 sm:col-span-2"
+              >
+                保存外链
+              </button>
+            </form>
+            {linkError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+              >
+                {linkError}
+              </div>
+            )}
+          </div>
         )}
       </section>
 
@@ -449,7 +557,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
           {data.projects.length > 0 && (
             <select
               aria-label="按项目筛选文件"
-              value={projectFilter}
+              value={effectiveProjectFilter}
               onChange={(e) => setProjectFilter(e.target.value)}
               className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]"
             >
@@ -470,10 +578,27 @@ export const FilesView: React.FC<FilesViewProps> = ({
           >
             <option value="all">全部状态</option>
             <option value="synced">已同步 / 外链</option>
-            <option value="local_only">待同步本地暂存</option>
+            <option value="local_only">待同步 / 异常</option>
           </select>
         </div>
       </section>
+
+      {downloadError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span>{downloadError}</span>
+          <button
+            type="button"
+            onClick={() => setDownloadError(null)}
+            aria-label="关闭下载错误提示"
+            className="rounded p-0.5 hover:bg-rose-500/15"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* File List */}
       <div className="surface-card overflow-hidden rounded-xl">
@@ -493,7 +618,11 @@ export const FilesView: React.FC<FilesViewProps> = ({
               const Icon = getIcon(item.category)
               const proj = item.projectId ? projectMap.get(item.projectId) : undefined
               const refs = refCounts.get(item.id)
-              const confirmingDelete = confirmDeleteId === item.id
+              const isItemUploading = item.kind === 'file' && item.syncStatus === 'uploading'
+              const isItemDownloading = downloadingIds.has(item.id)
+              const confirmingDelete = !isItemUploading && confirmDeleteId === item.id
+              const safeExternalUrl =
+                item.kind === 'link' && isSafeHttpUrl(item.externalUrl) ? item.externalUrl : null
 
               return (
                 <li
@@ -531,6 +660,14 @@ export const FilesView: React.FC<FilesViewProps> = ({
                               <Loader2 className="h-2.5 w-2.5 animate-spin" />
                               上传中
                             </span>
+                          ) : item.syncStatus === 'error' ? (
+                            <span
+                              title={item.syncError || '上传失败'}
+                              className="inline-flex items-center gap-1 rounded border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-700 dark:text-rose-300"
+                            >
+                              <AlertCircle className="h-2.5 w-2.5" />
+                              上传失败
+                            </span>
                           ) : (
                             <span
                               title={item.syncError || '保存在本机 IndexedDB，连接私有仓库后自动上传'}
@@ -547,6 +684,12 @@ export const FilesView: React.FC<FilesViewProps> = ({
                           </span>
                         )}
                       </div>
+
+                      {item.kind === 'file' && item.syncStatus === 'error' && item.syncError && (
+                        <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                          失败原因：{item.syncError}
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--text-muted)] tabular-nums">
                         <span>{CATEGORY_LABELS[item.category]}</span>
@@ -596,7 +739,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                         {data.projects.length > 0 && (
                           <select
                             aria-label="修改文件所属项目"
-                            value={item.projectId || ''}
+                            value={item.projectId && projectMap.has(item.projectId) ? item.projectId : ''}
                             onChange={(e) =>
                               onUpdateAttachment(item.id, { projectId: e.target.value || undefined })
                             }
@@ -628,37 +771,43 @@ export const FilesView: React.FC<FilesViewProps> = ({
                     {item.kind === 'file' ? (
                       <button
                         type="button"
-                        disabled={downloadingId === item.id}
+                        disabled={isItemDownloading}
                         onClick={() => void handleDownload(item)}
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                       >
-                        {downloadingId === item.id ? (
+                        {isItemDownloading ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <Download className="h-3.5 w-3.5" />
                         )}
                         下载
                       </button>
+                    ) : safeExternalUrl ? (
+                      <a
+                        href={safeExternalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        打开
+                      </a>
                     ) : (
-                      item.externalUrl && (
-                        <a
-                          href={item.externalUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          打开
-                        </a>
-                      )
+                      <span
+                        title="外部链接协议不合法，已禁止跳转"
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+                      >
+                        链接无效
+                      </span>
                     )}
 
                     {!confirmingDelete ? (
                       <button
                         type="button"
+                        disabled={isItemUploading}
                         onClick={() => setConfirmDeleteId(item.id)}
-                        title="彻底删除文件"
-                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                        title={isItemUploading ? '文件正在上传，请完成后再删除' : '彻底删除文件'}
+                        className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-400"
                         aria-label={`删除文件 ${item.name}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />

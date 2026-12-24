@@ -20,6 +20,7 @@ interface MiniCalendarPickerProps {
   value: string // YYYY-MM-DD (in 'week' mode, Monday weekStart YYYY-MM-DD)
   onChange: (dateStr: string) => void
   data: WorkbenchData
+  today?: string
   mode?: 'day' | 'week'
   triggerLabel?: string
   fullWidth?: boolean
@@ -58,17 +59,27 @@ const MONTH_LABELS = [
 const POPOVER_WIDTH = 296
 const EST_POPOVER_HEIGHT = 348
 
+function isSameLayout(a: AnchorLayout, b: AnchorLayout): boolean {
+  return (
+    a.isMobile === b.isMobile &&
+    a.left === b.left &&
+    a.top === b.top &&
+    a.bottom === b.bottom
+  )
+}
+
 export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
   id,
   value,
   onChange,
   data,
+  today: todayProp,
   mode = 'day',
   triggerLabel,
   fullWidth = false,
   ariaLabel = '选择日期',
 }) => {
-  const today = getTodayStr()
+  const today = todayProp || getTodayStr()
   const thisWeekStart = getWeekStart(today)
 
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -81,15 +92,21 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
   const [hoveredDate, setHoveredDate] = useState<string | null>(null)
   const [layout, setLayout] = useState<AnchorLayout>({ isMobile: false, left: 0, top: 0 })
 
-  const computeLayout = useCallback((): AnchorLayout => {
+  const computeLayout = useCallback((): { layout: AnchorLayout; outOfView: boolean } => {
     if (typeof window === 'undefined') {
-      return { isMobile: false, left: 0, top: 0 }
+      return { layout: { isMobile: false, left: 0, top: 0 }, outOfView: false }
     }
     const isMobile = window.innerWidth < 640
     if (isMobile || !triggerRef.current) {
-      return { isMobile: true, left: 0, top: 0 }
+      return { layout: { isMobile: true, left: 0, top: 0 }, outOfView: false }
     }
     const rect = triggerRef.current.getBoundingClientRect()
+    const outOfView =
+      rect.bottom <= 0 ||
+      rect.top >= window.innerHeight ||
+      rect.right <= 0 ||
+      rect.left >= window.innerWidth
+
     const left = Math.max(
       12,
       Math.min(window.innerWidth - POPOVER_WIDTH - 12, rect.right - POPOVER_WIDTH),
@@ -97,15 +114,22 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
     const spaceBelow = window.innerHeight - rect.bottom
     if (spaceBelow < EST_POPOVER_HEIGHT && rect.top >= EST_POPOVER_HEIGHT) {
       return {
-        isMobile: false,
-        left,
-        bottom: window.innerHeight - rect.top + 6,
+        layout: {
+          isMobile: false,
+          left,
+          bottom: Math.max(12, window.innerHeight - rect.top + 6),
+        },
+        outOfView,
       }
     }
+    const maxTop = Math.max(12, window.innerHeight - EST_POPOVER_HEIGHT - 12)
     return {
-      isMobile: false,
-      left,
-      top: rect.bottom + 6,
+      layout: {
+        isMobile: false,
+        left,
+        top: Math.max(12, Math.min(maxTop, rect.bottom + 6)),
+      },
+      outOfView,
     }
   }, [])
 
@@ -119,7 +143,7 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
     setViewMonth(parsed.getMonth())
     setPickerView('days')
     setHoveredDate(null)
-    setLayout(computeLayout())
+    setLayout(computeLayout().layout)
     setOpen(true)
   }
 
@@ -127,7 +151,12 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
     if (!open) return
 
     const handleReposition = () => {
-      setLayout(computeLayout())
+      const next = computeLayout()
+      if (!next.layout.isMobile && next.outOfView) {
+        setOpen(false)
+        return
+      }
+      setLayout((prev) => (isSameLayout(prev, next.layout) ? prev : next.layout))
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -136,7 +165,8 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
       }
     }
 
-    const handleMouseDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: PointerEvent) => {
+      if (window.innerWidth < 640) return
       const target = e.target as Node | null
       if (!target) return
       if (triggerRef.current?.contains(target)) return
@@ -144,16 +174,19 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
       setOpen(false)
     }
 
+    const vv = window.visualViewport
     window.addEventListener('resize', handleReposition)
     window.addEventListener('scroll', handleReposition, true)
+    vv?.addEventListener('resize', handleReposition)
     document.addEventListener('keydown', handleKeyDown)
-    document.addEventListener('mousedown', handleMouseDown)
+    document.addEventListener('pointerdown', handlePointerDown)
 
     return () => {
       window.removeEventListener('resize', handleReposition)
       window.removeEventListener('scroll', handleReposition, true)
+      vv?.removeEventListener('resize', handleReposition)
       document.removeEventListener('keydown', handleKeyDown)
-      document.removeEventListener('mousedown', handleMouseDown)
+      document.removeEventListener('pointerdown', handlePointerDown)
     }
   }, [open, computeLayout])
 
@@ -348,8 +381,10 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
     <div
       ref={popoverRef}
       role="dialog"
+      aria-modal={layout.isMobile ? 'true' : undefined}
       aria-label={mode === 'week' ? '按周跳转日历' : '按日跳转日历'}
-      className="surface-card z-50 rounded-xl p-3.5 shadow-2xl"
+      onClick={(e) => e.stopPropagation()}
+      className="surface-card z-50 max-h-[85dvh] overflow-y-auto rounded-xl p-3.5 shadow-2xl"
       style={
         layout.isMobile
           ? { width: 'min(316px, calc(100vw - 32px))' }
@@ -578,7 +613,7 @@ export const MiniCalendarPicker: React.FC<MiniCalendarPickerProps> = ({
           layout.isMobile ? (
             <div
               className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
-              onMouseDown={(e) => {
+              onClick={(e) => {
                 if (e.target === e.currentTarget) setOpen(false)
               }}
             >

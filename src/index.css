@@ -3,6 +3,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light;
   --bg-page: #fafafa;
   --bg-surface: #ffffff;
   --bg-subtle: #f4f4f5;
@@ -17,6 +18,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --bg-page: #0c0c0e;
   --bg-surface: #131316;
   --bg-subtle: #1b1b20;
@@ -46,6 +48,8 @@
     -moz-osx-font-smoothing: grayscale;
     background-color: var(--bg-page);
     color: var(--text-primary);
+    scrollbar-width: thin;
+    scrollbar-color: rgba(113, 113, 122, 0.32) transparent;
   }
 
   body {
@@ -55,8 +59,8 @@
     color: var(--text-primary);
   }
 
-  button,
-  [role="button"] {
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
     cursor: pointer;
   }
 
@@ -67,18 +71,16 @@
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
+@layer components {
+  .surface-card {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+  }
 
-.surface-card {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-}
-
-.surface-subtle {
-  background-color: var(--bg-subtle);
-  border: 1px solid var(--border-hairline);
+  .surface-subtle {
+    background-color: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+  }
 }
 
 /* Custom restrained scrollbars */

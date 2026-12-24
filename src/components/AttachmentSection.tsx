@@ -13,14 +13,14 @@ import {
   X,
 } from 'lucide-react'
 import type { AttachmentItem } from '../types'
-import { formatFileSize } from '../utils/fileHelpers'
+import { formatFileSize, normalizeSafeHttpUrl } from '../utils/fileHelpers'
 
 interface AttachmentSectionProps {
   label?: string
   attachedIds: string[]
   allAttachments: AttachmentItem[]
   onUploadFile: (file: File) => Promise<AttachmentItem>
-  onAddExternalLink: (name: string, url: string) => void
+  onAddExternalLink: (name: string, url: string) => AttachmentItem | null | void
   onLinkExisting: (attachmentId: string) => void
   onUnlink: (attachmentId: string) => void
   onPreview: (attachment: AttachmentItem) => void
@@ -54,8 +54,10 @@ export const AttachmentSection: React.FC<AttachmentSectionProps> = ({
   onPreview,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const uploadingRef = useRef(false)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [linkError, setLinkError] = useState<string | null>(null)
   const [showLinkForm, setShowLinkForm] = useState(false)
   const [showLibraryPicker, setShowLibraryPicker] = useState(false)
   const [linkName, setLinkName] = useState('')
@@ -77,26 +79,49 @@ export const AttachmentSection: React.FC<AttachmentSectionProps> = ({
   }, [allAttachments, attachedIds])
 
   const handleFilesSelected = async (files: FileList | null) => {
-    if (!files || files.length === 0) return
+    if (!files || files.length === 0 || uploadingRef.current) return
+    uploadingRef.current = true
     setError(null)
     setUploading(true)
+    const errors: string[] = []
     try {
       for (const file of Array.from(files)) {
-        await onUploadFile(file)
+        try {
+          await onUploadFile(file)
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : `${file.name} 上传失败`)
+        }
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '文件上传失败')
+      if (errors.length > 0) {
+        setError(errors.join('；'))
+      }
     } finally {
+      uploadingRef.current = false
       setUploading(false)
     }
   }
 
   const handleSubmitLink = (e: React.FormEvent) => {
     e.preventDefault()
-    if (!linkName.trim() || !linkUrl.trim()) return
-    onAddExternalLink(linkName, linkUrl)
+    setLinkError(null)
+    const cleanName = linkName.trim()
+    const normalizedUrl = normalizeSafeHttpUrl(linkUrl)
+    if (!cleanName) {
+      setLinkError('请输入文件或文档标题')
+      return
+    }
+    if (!normalizedUrl) {
+      setLinkError('请输入有效的 http:// 或 https:// 网址（不支持 javascript:、file: 等非网页协议）')
+      return
+    }
+    const added = onAddExternalLink(cleanName, normalizedUrl)
+    if (added === null) {
+      setLinkError('链接保存失败，请检查网址格式后重试')
+      return
+    }
     setLinkName('')
     setLinkUrl('')
+    setLinkError(null)
     setShowLinkForm(false)
   }
 
@@ -129,6 +154,7 @@ export const AttachmentSection: React.FC<AttachmentSectionProps> = ({
               onClick={() => {
                 setShowLibraryPicker((v) => !v)
                 setShowLinkForm(false)
+                setLinkError(null)
               }}
               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -142,6 +168,7 @@ export const AttachmentSection: React.FC<AttachmentSectionProps> = ({
             onClick={() => {
               setShowLinkForm((v) => !v)
               setShowLibraryPicker(false)
+              setLinkError(null)
             }}
             className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
@@ -182,32 +209,49 @@ export const AttachmentSection: React.FC<AttachmentSectionProps> = ({
       )}
 
       {showLinkForm && (
-        <form
-          onSubmit={handleSubmitLink}
-          className="grid grid-cols-1 gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 sm:grid-cols-12"
-        >
-          <input
-            type="text"
-            value={linkName}
-            onChange={(e) => setLinkName(e.target.value)}
-            placeholder="文件/文档标题"
-            className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-2 py-1 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-5"
-          />
-          <input
-            type="url"
-            value={linkUrl}
-            onChange={(e) => setLinkUrl(e.target.value)}
-            placeholder="https://... 网盘或文档链接"
-            className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-2 py-1 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-5"
-          />
-          <button
-            type="submit"
-            disabled={!linkName.trim() || !linkUrl.trim()}
-            className="rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40 sm:col-span-2"
+        <div className="space-y-1.5">
+          <form
+            onSubmit={handleSubmitLink}
+            className="grid grid-cols-1 gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 sm:grid-cols-12"
           >
-            挂载
-          </button>
-        </form>
+            <input
+              type="text"
+              value={linkName}
+              onChange={(e) => {
+                setLinkName(e.target.value)
+                if (linkError) setLinkError(null)
+              }}
+              placeholder="文件/文档标题"
+              className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-2 py-1 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-5"
+            />
+            <input
+              type="text"
+              inputMode="url"
+              value={linkUrl}
+              onChange={(e) => {
+                setLinkUrl(e.target.value)
+                if (linkError) setLinkError(null)
+              }}
+              placeholder="https://... 或域名，如 drive.google.com/..."
+              className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-2 py-1 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none sm:col-span-5"
+            />
+            <button
+              type="submit"
+              disabled={!linkName.trim() || !linkUrl.trim()}
+              className="rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40 sm:col-span-2"
+            >
+              挂载
+            </button>
+          </form>
+          {linkError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+            >
+              {linkError}
+            </div>
+          )}
+        </div>
       )}
 
       {showLibraryPicker && unlinkedItems.length > 0 && (
@@ -255,8 +299,14 @@ export const AttachmentSection: React.FC<AttachmentSectionProps> = ({
                   )}
                   {item.kind === 'file' && item.syncStatus !== 'synced' && (
                     <span
-                      title="仅存于当前浏览器，配置同步后自动上传至私有仓库"
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+                      title={
+                        item.syncStatus === 'error'
+                          ? item.syncError || '上传失败，可在文件资料库重试同步'
+                          : '仅存于当前浏览器，配置同步后自动上传至私有仓库'
+                      }
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        item.syncStatus === 'error' ? 'bg-rose-500' : 'bg-amber-500'
+                      }`}
                     />
                   )}
                 </button>

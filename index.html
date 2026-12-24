@@ -3,29 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; frame-src 'self' blob:; connect-src 'self' https://api.github.com; object-src 'none'; base-uri 'self'; form-action 'self';"
+    />
     <meta
       name="description"
       content="轻量级个人工作台：记录每日工作待办、每周目标、工作日完成度统计、复盘周报与工作文件资料库，支持本地优先存储与 GitHub 私有仓库严格鉴权同步。"
     />
-    <link rel="icon" type="image/svg+xml" href="/workbench/favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>工作台 · 每日待办与周目标</title>
-    <script>
-      ;(function () {
-        try {
-          var saved = localStorage.getItem('workbench_theme')
-          var prefersDark =
-            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
-          var theme = saved === 'dark' || saved === 'light' ? saved : prefersDark ? 'dark' : 'light'
-          if (theme === 'dark') document.documentElement.classList.add('dark')
-        } catch (e) {}
-      })()
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

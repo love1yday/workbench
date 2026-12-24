@@ -111,28 +111,119 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
+function hasControlChars(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+function stripControlChars(str: string): string {
+  let out = ''
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    if (code > 0x1f && code !== 0x7f) {
+      out += str[i]
+    }
+  }
+  return out
+}
+
+export function isSafeHttpUrl(url?: string): boolean {
+  if (!url || typeof url !== 'string') return false
+  const trimmed = url.trim()
+  if (!trimmed || hasControlChars(trimmed)) return false
+  if (!/^https?:\/\//i.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+export function normalizeSafeHttpUrl(raw: string): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || hasControlChars(trimmed)) return null
+
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  let candidate: string
+  if (hasScheme) {
+    if (!/^https?:\/\//i.test(trimmed)) return null
+    candidate = trimmed
+  } else if (trimmed.startsWith('//')) {
+    candidate = `https:${trimmed}`
+  } else {
+    candidate = `https://${trimmed}`
+  }
+
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (!parsed.hostname) return null
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+export async function isValidPdfBlob(blob: Blob): Promise<boolean> {
+  if (!blob || blob.size < 5) return false
+  try {
+    const buf = await blob.slice(0, 5).arrayBuffer()
+    const bytes = new Uint8Array(buf)
+    return (
+      bytes.length === 5 &&
+      bytes[0] === 0x25 && // %
+      bytes[1] === 0x50 && // P
+      bytes[2] === 0x44 && // D
+      bytes[3] === 0x46 && // F
+      bytes[4] === 0x2d // -
+    )
+  } catch {
+    return false
+  }
+}
+
+export function isSafeRepoPath(path?: string): boolean {
+  if (!path || typeof path !== 'string') return false
+  if (path.includes('..') || path.includes('\\') || hasControlChars(path)) return false
+  return /^files\/\d{4}-\d{2}\/[^/]+$/.test(path)
+}
+
 export function sanitizeFilename(rawName: string): string {
-  const cleaned = rawName
+  const cleaned = stripControlChars(rawName)
     .trim()
     .replace(/[/\\:*?"<>|#%]+/g, '_')
+    .replace(/\.{2,}/g, '.')
     .replace(/\s+/g, '-')
     .replace(/^\.+/, '')
   return cleaned.slice(0, 120) || 'untitled'
 }
 
 export function buildRepoFilePath(dateStr: string, id: string, filename: string): string {
-  const ym = dateStr.slice(0, 7) // YYYY-MM
-  const shortId = id.replace(/^att_/, '').slice(-8)
+  const rawYm = typeof dateStr === 'string' ? dateStr.slice(0, 7) : ''
+  const now = new Date()
+  const fallbackYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  const ym = /^\d{4}-\d{2}$/.test(rawYm) ? rawYm : fallbackYm
+  const shortId =
+    id
+      .replace(/^att_/, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(-8) || 'file'
   return `files/${ym}/${shortId}-${sanitizeFilename(filename)}`
 }
 
 export function blobToBase64(blob: Blob): Promise<string> {
+  if (blob.size === 0) return Promise.resolve('')
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => {
       const result = typeof reader.result === 'string' ? reader.result : ''
       const comma = result.indexOf(',')
-      resolve(comma >= 0 ? result.slice(comma + 1) : result)
+      resolve(comma >= 0 ? result.slice(comma + 1) : '')
     }
     reader.onerror = () => reject(new Error('读取文件内容失败'))
     reader.readAsDataURL(blob)
@@ -170,8 +261,9 @@ export function base64ToBlob(base64: string, mimeType: string): Blob {
 }
 
 /**
- * Optionally compresses large raster images (PNG/JPEG/WebP) to max 1920px edge
+ * Optionally compresses large raster images (PNG/JPEG/BMP) to max 1920px edge
  * when user enables the lightweight compression toggle. Defaults to original quality.
+ * Skips SVG, GIF, WebP, and AVIF to preserve vector/animation/transparency fidelity.
  */
 export async function maybeCompressImage(
   file: File,
@@ -183,27 +275,34 @@ export async function maybeCompressImage(
     !mime.startsWith('image/') ||
     mime === 'image/svg+xml' ||
     mime === 'image/gif' ||
+    mime === 'image/webp' ||
+    mime === 'image/avif' ||
     file.size < 250 * 1024
   ) {
     return { blob: file, mimeType: mime, name: file.name, compressed: false }
   }
 
+  let objectUrl: string | null = null
   try {
-    const objectUrl = URL.createObjectURL(file)
+    objectUrl = URL.createObjectURL(file)
+    const srcUrl = objectUrl
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image()
       el.onload = () => resolve(el)
       el.onerror = () => reject(new Error('decode failed'))
-      el.src = objectUrl
+      el.src = srcUrl
     })
-    URL.revokeObjectURL(objectUrl)
 
     const maxEdge = 1920
-    let { width, height } = img
+    let width = img.naturalWidth || img.width
+    let height = img.naturalHeight || img.height
+    if (!width || !height) {
+      return { blob: file, mimeType: mime, name: file.name, compressed: false }
+    }
     if (width > maxEdge || height > maxEdge) {
       const ratio = Math.min(maxEdge / width, maxEdge / height)
-      width = Math.round(width * ratio)
-      height = Math.round(height * ratio)
+      width = Math.max(1, Math.round(width * ratio))
+      height = Math.max(1, Math.round(height * ratio))
     }
 
     const canvas = document.createElement('canvas')
@@ -211,9 +310,14 @@ export async function maybeCompressImage(
     canvas.height = height
     const ctx = canvas.getContext('2d')
     if (!ctx) return { blob: file, mimeType: mime, name: file.name, compressed: false }
-    ctx.drawImage(img, 0, 0, width, height)
 
     const targetMime = mime === 'image/png' ? 'image/webp' : 'image/jpeg'
+    if (targetMime === 'image/jpeg') {
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, width, height)
+    }
+    ctx.drawImage(img, 0, 0, width, height)
+
     const compressedBlob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((b) => resolve(b), targetMime, 0.82),
     )
@@ -222,16 +326,26 @@ export async function maybeCompressImage(
       return { blob: file, mimeType: mime, name: file.name, compressed: false }
     }
 
-    const baseName = file.name.replace(/\.[^.]+$/, '')
-    const newExt = targetMime === 'image/webp' ? 'webp' : 'jpg'
+    const actualMime = compressedBlob.type || targetMime
+    const extByMime: Record<string, string> = {
+      'image/webp': 'webp',
+      'image/jpeg': 'jpg',
+      'image/png': 'png',
+    }
+    const baseName = file.name.replace(/\.[^.]+$/, '') || 'image'
+    const newExt = extByMime[actualMime] || getExtension(file.name) || 'bin'
     return {
       blob: compressedBlob,
-      mimeType: targetMime,
+      mimeType: actualMime,
       name: `${baseName}.${newExt}`,
       compressed: true,
     }
   } catch {
     return { blob: file, mimeType: mime, name: file.name, compressed: false }
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl)
+    }
   }
 }
 

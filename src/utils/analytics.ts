@@ -9,6 +9,7 @@ import {
   getWeekendDatesOfWeek,
   getWeekStart,
   getWorkdaysOfWeek,
+  isValidDateStr,
   isWeekend,
   isWorkday,
 } from './dates'
@@ -49,7 +50,8 @@ export function computeGoalProgress(goal: WeeklyGoal, todos: TodoItem[]): GoalPr
     }
   }
 
-  const clamped = Math.max(0, Math.min(100, Math.round(goal.manualProgress)))
+  const rawManual = Number.isFinite(goal.manualProgress) ? goal.manualProgress : 0
+  const clamped = Math.max(0, Math.min(100, Math.round(rawManual)))
   return {
     percent: clamped,
     mode: 'slider',
@@ -145,13 +147,19 @@ export function computeWorkdayTrend(
   referenceDate: string,
   count = 10,
 ): DailyTrendPoint[] {
+  const safeCount = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0
+  if (safeCount === 0 || !isValidDateStr(referenceDate)) return []
+
   const workdays: string[] = []
   let cursor = referenceDate
-  while (workdays.length < count) {
+  const maxSteps = safeCount * 3 + 14
+  let steps = 0
+  while (workdays.length < safeCount && steps < maxSteps) {
     if (isWorkday(cursor)) {
       workdays.unshift(cursor)
     }
     cursor = addDays(cursor, -1)
+    steps++
   }
 
   const byDate = new Map<string, { done: number; total: number }>()
@@ -290,11 +298,12 @@ export function computeProjectBreakdown(
 
   for (const t of filtered) {
     const proj = t.projectId ? projectMap.get(t.projectId) : undefined
-    const key = proj ? proj.id : '__none__'
+    const projName = proj ? proj.name.trim() : ''
+    const key = proj && projName ? proj.id : '__none__'
     const cur = buckets.get(key) || {
-      projectId: proj ? proj.id : null,
-      name: proj ? proj.name : '未分类',
-      color: proj ? proj.color : 'slate',
+      projectId: key === '__none__' ? null : proj!.id,
+      name: key === '__none__' ? '未分类' : projName,
+      color: key === '__none__' ? 'slate' : proj!.color,
       total: 0,
       done: 0,
     }
@@ -317,7 +326,7 @@ export function generateWeeklyMarkdownReport(data: WorkbenchData, weekStart: str
   const wdStats = computeWeekWorkdayStats(data.todos, weekStart)
   const gStats = computeWeekGoalStats(data.weeklyGoals, data.todos, weekStart)
   const weekGoals = data.weeklyGoals.filter((g) => g.weekStart === weekStart)
-  const projectMap = new Map(data.projects.map((p) => [p.id, p.name]))
+  const projectMap = new Map(data.projects.map((p) => [p.id, p.name.trim()]))
   const retro = data.weeklyRetros[weekStart]
 
   const lines: string[] = []
@@ -341,7 +350,8 @@ export function generateWeeklyMarkdownReport(data: WorkbenchData, weekStart: str
   } else {
     for (const g of weekGoals) {
       const prog = computeGoalProgress(g, data.todos)
-      const projLabel = g.projectId && projectMap.get(g.projectId) ? `[${projectMap.get(g.projectId)}] ` : ''
+      const projName = g.projectId ? projectMap.get(g.projectId) : undefined
+      const projLabel = projName ? `[${projName}] ` : ''
       const mark = prog.percent >= 100 ? '[x]' : '[ ]'
       lines.push(`- ${mark} ${projLabel}**${g.title}** — ${prog.percent}%（${prog.label}）`)
     }
@@ -355,18 +365,23 @@ export function generateWeeklyMarkdownReport(data: WorkbenchData, weekStart: str
 
   if (doneTodos.length === 0) {
     lines.push('- 本周暂无已完成的待办记录')
+    lines.push('')
   } else {
-    const grouped = new Map<string, TodoItem[]>()
+    const grouped = new Map<string, { name: string; items: TodoItem[] }>()
     for (const t of doneTodos) {
-      const groupName = (t.projectId && projectMap.get(t.projectId)) || '常规工作'
-      const list = grouped.get(groupName) || []
-      list.push(t)
-      grouped.set(groupName, list)
+      const projName = t.projectId ? projectMap.get(t.projectId) : undefined
+      const key = t.projectId && projName ? t.projectId : '__none__'
+      const groupName = key === '__none__' ? '常规工作' : projName!
+      const bucket = grouped.get(key) || { name: groupName, items: [] }
+      bucket.items.push(t)
+      grouped.set(key, bucket)
     }
-    for (const [groupName, items] of grouped) {
+    for (const { name: groupName, items } of grouped.values()) {
       lines.push(`### ${groupName}`)
       for (const item of items) {
-        const suffix = isWeekend(item.date) ? `（周末 ${formatShortMonthDay(item.date)}）` : `（${formatShortMonthDay(item.date)}）`
+        const suffix = isWeekend(item.date)
+          ? `（周末 ${formatShortMonthDay(item.date)}）`
+          : `（${formatShortMonthDay(item.date)}）`
         lines.push(`- ${item.title}${suffix}`)
       }
       lines.push('')
@@ -375,13 +390,16 @@ export function generateWeeklyMarkdownReport(data: WorkbenchData, weekStart: str
 
   const pendingTodos = data.todos
     .filter((t) => weekDates.has(t.date) && t.status !== 'done')
-    .sort((a, b) => a.date.localeCompare(b.date))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order)
 
   if (pendingTodos.length > 0) {
     lines.push('## 四、未完成 / 进行中事项')
     for (const item of pendingTodos) {
       const stateTag = item.status === 'in_progress' ? '进行中' : '待办'
-      lines.push(`- [${stateTag}] ${item.title}（${formatShortMonthDay(item.date)}）`)
+      const suffix = isWeekend(item.date)
+        ? `（周末 ${formatShortMonthDay(item.date)}）`
+        : `（${formatShortMonthDay(item.date)}）`
+      lines.push(`- [${stateTag}] ${item.title}${suffix}`)
     }
     lines.push('')
   }
@@ -389,13 +407,23 @@ export function generateWeeklyMarkdownReport(data: WorkbenchData, weekStart: str
   const attachmentMap = new Map(data.attachments.map((a) => [a.id, a.name]))
   const cleanExternalMarkdown = (md: string) =>
     md
-      .replace(/!\[([^\]]*)\]\(wb-file:\/\/([^)]+)\)/g, (_m, alt: string, id: string) => {
-        const label = attachmentMap.get(id) || alt || '图片附件'
-        return `[图片附件：${label}]`
-      })
-      .replace(/\[([^\]]*)\]\(wb-file:\/\/([^)]+)\)/g, (_m, label: string, id: string) => {
-        const name = attachmentMap.get(id) || label || '文件附件'
-        return `[附件：${name}]`
+      .replace(
+        /!\[((?:[^[\]\n\\]|\\.|\[[^\]\n]*\])*)\]\(\s*wb-file:\/\/([^\s)]+)(?:\s+[^)]*)?\)/gi,
+        (_m, alt: string, id: string) => {
+          const label = attachmentMap.get(id) || alt.replace(/\\([[\]])/g, '$1') || '图片附件'
+          return `[图片附件：${label}]`
+        },
+      )
+      .replace(
+        /\[((?:[^[\]\n\\]|\\.|\[[^\]\n]*\])*)\]\(\s*wb-file:\/\/([^\s)]+)(?:\s+[^)]*)?\)/gi,
+        (_m, label: string, id: string) => {
+          const name = attachmentMap.get(id) || label.replace(/\\([[\]])/g, '$1') || '文件附件'
+          return `[附件：${name}]`
+        },
+      )
+      .replace(/<?wb-file:\/\/([^\s)>'"]+)>?/gi, (_m, id: string) => {
+        const name = attachmentMap.get(id)
+        return name ? `[附件：${name}]` : '[内部附件]'
       })
 
   if (retro && (retro.highlights.trim() || retro.blockers.trim() || retro.nextWeekFocus.trim())) {

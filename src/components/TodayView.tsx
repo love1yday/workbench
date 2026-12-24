@@ -40,6 +40,7 @@ import { MiniCalendarPicker } from './MiniCalendarPicker'
 
 interface TodayViewProps {
   data: WorkbenchData
+  today?: string
   isEmpty: boolean
   selectedDate: string
   onSelectDate: (date: string) => void
@@ -62,6 +63,7 @@ interface TodayViewProps {
   onRollover: (todoIds: string[], targetDate: string) => void
   onDismissRollover: (dateStr: string) => void
   onSaveDailyNote: (date: string, content: string) => void
+  onUpdateDailyNote?: (date: string, updater: (prevContent: string) => string) => void
   onLoadSample: () => void
   onMaterializeRecurring: (dateStr: string) => void
   onUploadFile: (
@@ -89,6 +91,7 @@ const PRIORITY_RANK: Record<Priority, number> = { high: 0, medium: 1, low: 2 }
 
 export const TodayView: React.FC<TodayViewProps> = ({
   data,
+  today: todayProp,
   isEmpty,
   selectedDate,
   onSelectDate,
@@ -104,6 +107,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onRollover,
   onDismissRollover,
   onSaveDailyNote,
+  onUpdateDailyNote,
   onLoadSample,
   onMaterializeRecurring,
   onUploadFile,
@@ -113,7 +117,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onPreviewAttachment,
   onResolveBlob,
 }) => {
-  const today = getTodayStr()
+  const today = todayProp || getTodayStr()
   const isToday = selectedDate === today
   const weekend = isWeekend(selectedDate)
   const currentWeekStart = getWeekStart(selectedDate)
@@ -135,12 +139,18 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [notePreview, setNotePreview] = useState(false)
   const [noteUploading, setNoteUploading] = useState(false)
   const [noteUploadErr, setNoteUploadErr] = useState<string | null>(null)
+  const noteUploadingRef = useRef(false)
   const noteFileInputRef = useRef<HTMLInputElement>(null)
   const noteTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const selectedDateRef = useRef(selectedDate)
+  const notePreviewRef = useRef(notePreview)
 
+  // Never materialize recurring rules retroactively onto historical dates
   useEffect(() => {
-    onMaterializeRecurring(selectedDate)
-  }, [selectedDate, onMaterializeRecurring])
+    if (selectedDate >= today) {
+      onMaterializeRecurring(selectedDate)
+    }
+  }, [selectedDate, today, onMaterializeRecurring])
 
   const projectMap = useMemo(
     () => new Map(data.projects.map((p) => [p.id, p])),
@@ -152,10 +162,21 @@ export const TodayView: React.FC<TodayViewProps> = ({
     [data.weeklyGoals, currentWeekStart],
   )
 
+  const weekGoalIdSet = useMemo(() => new Set(weekGoals.map((g) => g.id)), [weekGoals])
+
   const goalMap = useMemo(
     () => new Map(data.weeklyGoals.map((g) => [g.id, g])),
     [data.weeklyGoals],
   )
+
+  // Derive valid filter & form IDs so deleted projects or week switches never leave ghost filters/links
+  const effectiveFilterProjectId =
+    filterProjectId === 'all' || projectMap.has(filterProjectId) ? filterProjectId : 'all'
+  const effectiveFilterGoalId =
+    filterGoalId === 'all' || weekGoalIdSet.has(filterGoalId) ? filterGoalId : 'all'
+  const effectiveNewProjectId =
+    newProjectId && projectMap.has(newProjectId) ? newProjectId : ''
+  const effectiveNewGoalId = newGoalId && weekGoalIdSet.has(newGoalId) ? newGoalId : ''
 
   const dayTodos = useMemo(
     () => data.todos.filter((t) => t.date === selectedDate),
@@ -164,11 +185,15 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
   const filteredTodos = useMemo(() => {
     return dayTodos.filter((t) => {
-      if (filterProjectId !== 'all' && t.projectId !== filterProjectId) return false
-      if (filterGoalId !== 'all' && t.weeklyGoalId !== filterGoalId) return false
+      if (effectiveFilterProjectId !== 'all' && t.projectId !== effectiveFilterProjectId) {
+        return false
+      }
+      if (effectiveFilterGoalId !== 'all' && t.weeklyGoalId !== effectiveFilterGoalId) {
+        return false
+      }
       return true
     })
-  }, [dayTodos, filterProjectId, filterGoalId])
+  }, [dayTodos, effectiveFilterProjectId, effectiveFilterGoalId])
 
   const activeTodos = useMemo(() => {
     return filteredTodos
@@ -202,47 +227,78 @@ export const TodayView: React.FC<TodayViewProps> = ({
   }, [isToday, data.dismissedRolloverDates, data.todos, today])
 
   const dailyNoteContent = data.dailyNotes[selectedDate]?.content || ''
+  const dailyNoteContentRef = useRef(dailyNoteContent)
+
+  useEffect(() => {
+    selectedDateRef.current = selectedDate
+    notePreviewRef.current = notePreview
+    dailyNoteContentRef.current = dailyNoteContent
+  }, [selectedDate, notePreview, dailyNoteContent])
 
   const insertAttachmentIntoNote = async (files: File[]) => {
     if (files.length === 0) return
+    if (noteUploadingRef.current) {
+      setNoteUploadErr('正在上传上一批附件，请稍候完成后再粘贴或插入。')
+      return
+    }
+    noteUploadingRef.current = true
     setNoteUploadErr(null)
     setNoteUploading(true)
+    const targetDate = selectedDate
+    const snippets: string[] = []
+    const errors: string[] = []
+
     try {
-      const snippets: string[] = []
       for (const file of files) {
-        const namedFile =
-          file.name && file.name !== 'image.png'
-            ? file
-            : new File(
-                [file],
-                `截图-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.png`,
-                { type: file.type || 'image/png' },
-              )
-        const item = await onUploadFile(namedFile, { date: selectedDate })
-        if (item.category === 'image') {
-          snippets.push(`![${item.name}](wb-file://${item.id})`)
-        } else {
-          snippets.push(`[${item.name}](wb-file://${item.id})`)
+        try {
+          const namedFile =
+            file.name && file.name !== 'image.png'
+              ? file
+              : new File(
+                  [file],
+                  `截图-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.png`,
+                  { type: file.type || 'image/png' },
+                )
+          const item = await onUploadFile(namedFile, { date: targetDate })
+          if (item.category === 'image') {
+            snippets.push(`![${item.name}](wb-file://${item.id})`)
+          } else {
+            snippets.push(`[${item.name}](wb-file://${item.id})`)
+          }
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : `${file.name || '剪贴板文件'} 上传失败`)
         }
       }
-      const insertion = snippets.join('\n')
-      const el = noteTextareaRef.current
-      if (el && !notePreview) {
-        const start = el.selectionStart ?? dailyNoteContent.length
-        const end = el.selectionEnd ?? dailyNoteContent.length
-        const prefix = start > 0 && !dailyNoteContent.slice(0, start).endsWith('\n') ? '\n' : ''
-        const next =
-          dailyNoteContent.slice(0, start) + prefix + insertion + '\n' + dailyNoteContent.slice(end)
-        onSaveDailyNote(selectedDate, next)
-      } else {
-        const next = dailyNoteContent.trim()
-          ? `${dailyNoteContent.trimEnd()}\n\n${insertion}`
-          : insertion
-        onSaveDailyNote(selectedDate, next)
+
+      if (snippets.length > 0) {
+        const insertion = snippets.join('\n')
+        const applyInsertion = (prevContent: string): string => {
+          const el = noteTextareaRef.current
+          if (el && !notePreviewRef.current && selectedDateRef.current === targetDate) {
+            const rawStart = el.selectionStart ?? prevContent.length
+            const rawEnd = el.selectionEnd ?? prevContent.length
+            const start = Math.max(0, Math.min(prevContent.length, rawStart))
+            const end = Math.max(start, Math.min(prevContent.length, rawEnd))
+            const prefix = start > 0 && !prevContent.slice(0, start).endsWith('\n') ? '\n' : ''
+            return (
+              prevContent.slice(0, start) + prefix + insertion + '\n' + prevContent.slice(end)
+            )
+          }
+          return prevContent.trim() ? `${prevContent.trimEnd()}\n\n${insertion}` : insertion
+        }
+
+        if (onUpdateDailyNote) {
+          onUpdateDailyNote(targetDate, applyInsertion)
+        } else {
+          onSaveDailyNote(targetDate, applyInsertion(dailyNoteContentRef.current))
+        }
       }
-    } catch (err) {
-      setNoteUploadErr(err instanceof Error ? err.message : '粘贴或插入文件失败')
+
+      if (errors.length > 0) {
+        setNoteUploadErr(errors.join('；'))
+      }
     } finally {
+      noteUploadingRef.current = false
       setNoteUploading(false)
     }
   }
@@ -257,6 +313,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
     }
     if (files.length > 0) {
       e.preventDefault()
+      if (noteUploadingRef.current) {
+        setNoteUploadErr('正在上传上一批附件，请稍候完成后再粘贴。')
+        return
+      }
       void insertAttachmentIntoNote(files)
     }
   }
@@ -268,8 +328,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
       date: selectedDate,
       title: newTitle,
       priority: newPriority,
-      projectId: newProjectId || undefined,
-      weeklyGoalId: newGoalId || undefined,
+      projectId: effectiveNewProjectId || undefined,
+      weeklyGoalId: effectiveNewGoalId || undefined,
     })
     setNewTitle('')
   }
@@ -283,6 +343,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
     }
     setRolloverPickerOpen(false)
   }
+
+  const activeFilterGoalTitle =
+    effectiveFilterGoalId !== 'all' ? goalMap.get(effectiveFilterGoalId)?.title || '' : ''
 
   return (
     <div className="space-y-6">
@@ -352,6 +415,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               id="btn-date-picker"
               mode="day"
               value={selectedDate}
+              today={today}
               onChange={onSelectDate}
               data={data}
               ariaLabel="打开月度日历选择日期"
@@ -529,7 +593,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               {data.projects.length > 0 && (
                 <select
                   aria-label="选择项目标签"
-                  value={newProjectId}
+                  value={effectiveNewProjectId}
                   onChange={(e) => setNewProjectId(e.target.value)}
                   className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-secondary)] focus:border-blue-500 focus:outline-none"
                 >
@@ -545,7 +609,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               {weekGoals.length > 0 && (
                 <select
                   aria-label="关联本周目标"
-                  value={newGoalId}
+                  value={effectiveNewGoalId}
                   onChange={(e) => setNewGoalId(e.target.value)}
                   className="max-w-[220px] truncate rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-secondary)] focus:border-blue-500 focus:outline-none"
                 >
@@ -561,7 +625,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
           </form>
 
           {/* Project / Goal Filter Bar */}
-          {(data.projects.length > 0 || filterGoalId !== 'all') && (
+          {(data.projects.length > 0 || effectiveFilterGoalId !== 'all') && (
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
@@ -570,7 +634,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   setFilterGoalId('all')
                 }}
                 className={`rounded-lg px-2.5 py-1 text-xs transition-colors ${
-                  filterProjectId === 'all' && filterGoalId === 'all'
+                  effectiveFilterProjectId === 'all' && effectiveFilterGoalId === 'all'
                     ? 'bg-[var(--text-primary)] font-medium text-[var(--bg-surface)]'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                 }`}
@@ -580,7 +644,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
               {data.projects.map((p) => {
                 const count = dayTodos.filter((t) => t.projectId === p.id).length
-                const active = filterProjectId === p.id
+                const active = effectiveFilterProjectId === p.id
                 return (
                   <button
                     key={p.id}
@@ -599,14 +663,17 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 )
               })}
 
-              {filterGoalId !== 'all' && (
+              {effectiveFilterGoalId !== 'all' && activeFilterGoalTitle && (
                 <button
                   type="button"
                   onClick={() => setFilterGoalId('all')}
                   className="inline-flex items-center gap-1 rounded-lg border border-blue-500/25 bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-300"
                 >
                   <Target className="h-3 w-3" />
-                  筛选目标：{goalMap.get(filterGoalId)?.title.slice(0, 14)}…
+                  筛选目标：
+                  {activeFilterGoalTitle.length > 14
+                    ? `${activeFilterGoalTitle.slice(0, 14)}…`
+                    : activeFilterGoalTitle}
                   <X className="h-3 w-3" />
                 </button>
               )}
@@ -639,9 +706,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
             {activeTodos.length === 0 ? (
               <div className="px-4 py-10 text-center text-xs text-[var(--text-muted)]">
-                {dayTodos.length > 0 && doneTodos.length === filteredTodos.length
+                {filteredTodos.length > 0 && doneTodos.length === filteredTodos.length
                   ? '今日当前列表任务已全部完成。'
-                  : '暂无待处理事项，在上方输入框按 Enter 添加。'}
+                  : effectiveFilterProjectId !== 'all' || effectiveFilterGoalId !== 'all'
+                    ? '当前筛选条件下暂无待处理事项。'
+                    : '暂无待处理事项，在上方输入框按 Enter 添加。'}
               </div>
             ) : (
               <ul className="divide-y divide-[var(--border-hairline)]">
@@ -649,6 +718,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   <TodoRow
                     key={todo.id}
                     data={data}
+                    today={today}
                     todo={todo}
                     expanded={expandedId === todo.id}
                     onToggleExpand={() => setExpandedId((id) => (id === todo.id ? null : todo.id))}
@@ -723,6 +793,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     <TodoRow
                       key={todo.id}
                       data={data}
+                      today={today}
                       todo={todo}
                       expanded={expandedId === todo.id}
                       onToggleExpand={() =>
@@ -808,7 +879,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <div className="space-y-2.5">
                 {weekGoals.map((goal) => {
                   const prog = computeGoalProgress(goal, data.todos)
-                  const selected = filterGoalId === goal.id
+                  const selected = effectiveFilterGoalId === goal.id
                   const proj = goal.projectId ? projectMap.get(goal.projectId) : undefined
                   return (
                     <button
@@ -925,9 +996,17 @@ export const TodayView: React.FC<TodayViewProps> = ({
             {noteUploadErr && (
               <div
                 role="alert"
-                className="mb-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+                className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
               >
-                {noteUploadErr}
+                <span>{noteUploadErr}</span>
+                <button
+                  type="button"
+                  onClick={() => setNoteUploadErr(null)}
+                  aria-label="关闭上传错误提示"
+                  className="rounded p-0.5 hover:bg-amber-500/15"
+                >
+                  <X className="h-3 w-3" />
+                </button>
               </div>
             )}
 
@@ -965,6 +1044,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
 interface TodoRowProps {
   data: WorkbenchData
+  today: string
   todo: TodoItem
   expanded: boolean
   onToggleExpand: () => void
@@ -983,7 +1063,7 @@ interface TodoRowProps {
   onToggleSubtask: (subtaskId: string) => void
   onDeleteSubtask: (subtaskId: string) => void
   onUploadFile: (file: File) => Promise<AttachmentItem>
-  onAddExternalLink: (name: string, url: string) => void
+  onAddExternalLink: (name: string, url: string) => AttachmentItem | null
   onLinkExisting: (attachmentId: string) => void
   onUnlink: (attachmentId: string) => void
   onPreviewAttachment: (attachment: AttachmentItem) => void
@@ -991,6 +1071,7 @@ interface TodoRowProps {
 
 const TodoRow: React.FC<TodoRowProps> = ({
   data,
+  today,
   todo,
   expanded,
   onToggleExpand,
@@ -1014,10 +1095,14 @@ const TodoRow: React.FC<TodoRowProps> = ({
   onUnlink,
   onPreviewAttachment,
 }) => {
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [editingTitle, setEditingTitle] = useState<string | null>(null)
+
   const isDone = todo.status === 'done'
   const isFocusing = todo.status === 'in_progress'
   const subtasksDone = todo.subtasks.filter((s) => s.done).length
   const attCount = (todo.attachmentIds || []).length
+  const hasHistoricalGoal = Boolean(goal && !weekGoals.some((g) => g.id === goal.id))
 
   return (
     <li
@@ -1068,7 +1153,7 @@ const TodoRow: React.FC<TodoRowProps> = ({
                   className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] transition-colors ${
                     isFocusing
                       ? 'bg-amber-500/15 font-medium text-amber-700 dark:text-amber-300'
-                      : 'text-[var(--text-muted)] opacity-0 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus:opacity-100'
+                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:focus:opacity-100'
                   }`}
                 >
                   <Flame className="h-3 w-3" />
@@ -1090,15 +1175,37 @@ const TodoRow: React.FC<TodoRowProps> = ({
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={onDelete}
-                title="删除待办"
-                className="rounded-md p-1 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-rose-500/10 hover:text-rose-600 group-hover:opacity-100 focus:opacity-100 dark:hover:text-rose-400"
-                aria-label="删除待办"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
+              {!confirmDelete ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  title="删除待办"
+                  className="rounded-md p-1 text-[var(--text-muted)] transition-opacity hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:focus:opacity-100"
+                  aria-label="删除待办"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              ) : (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDelete(false)
+                      onDelete()
+                    }}
+                    className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-rose-700"
+                  >
+                    删除
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded-md border border-[var(--border-hairline)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1168,8 +1275,34 @@ const TodoRow: React.FC<TodoRowProps> = ({
           <div className="space-y-3.5">
             <input
               type="text"
-              value={todo.title}
-              onChange={(e) => onUpdate({ title: e.target.value })}
+              value={editingTitle ?? todo.title}
+              onFocus={() => setEditingTitle(todo.title)}
+              onChange={(e) => {
+                const next = e.target.value
+                setEditingTitle(next)
+                if (next.trim()) {
+                  onUpdate({ title: next })
+                }
+              }}
+              onBlur={() => {
+                if (editingTitle !== null) {
+                  const clean = editingTitle.trim()
+                  if (clean && clean !== todo.title) {
+                    onUpdate({ title: clean })
+                  }
+                  setEditingTitle(null)
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur()
+                } else if (e.key === 'Escape') {
+                  setEditingTitle(null)
+                  e.currentTarget.blur()
+                }
+              }}
+              placeholder="待办标题（不能为空）"
               className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] focus:border-blue-500 focus:outline-none"
             />
 
@@ -1187,7 +1320,7 @@ const TodoRow: React.FC<TodoRowProps> = ({
 
               <select
                 aria-label="修改项目标签"
-                value={todo.projectId || ''}
+                value={todo.projectId && projects.some((p) => p.id === todo.projectId) ? todo.projectId : ''}
                 onChange={(e) => onUpdate({ projectId: e.target.value || undefined })}
                 className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-secondary)]"
               >
@@ -1206,6 +1339,9 @@ const TodoRow: React.FC<TodoRowProps> = ({
                 className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-secondary)]"
               >
                 <option value="">不关联周目标</option>
+                {hasHistoricalGoal && goal && (
+                  <option value={goal.id}>往周目标：{goal.title}</option>
+                )}
                 {weekGoals.map((g) => (
                   <option key={g.id} value={g.id}>
                     {g.title}
@@ -1217,6 +1353,7 @@ const TodoRow: React.FC<TodoRowProps> = ({
                 id={`btn-todo-date-${todo.id}`}
                 mode="day"
                 value={todo.date}
+                today={today}
                 onChange={(nextDate) => onUpdate({ date: nextDate })}
                 data={data}
                 fullWidth
@@ -1290,6 +1427,7 @@ const TodoRow: React.FC<TodoRowProps> = ({
                   value={subtaskDraft}
                   onChange={(e) => onSubtaskDraftChange(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
                     if (e.key === 'Enter' && subtaskDraft.trim()) {
                       e.preventDefault()
                       onAddSubtask(subtaskDraft)

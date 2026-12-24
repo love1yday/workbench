@@ -14,13 +14,18 @@ import { formatChineseDate, formatWorkdayRange, getTodayStr, getWeekStart } from
 
 interface AnalyticsViewProps {
   data: WorkbenchData
+  today?: string
   onJumpToDate: (dateStr: string) => void
 }
 
 const HEATMAP_ROW_LABELS = ['一', '二', '三', '四', '五', '六', '日']
 
-export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ data, onJumpToDate }) => {
-  const today = getTodayStr()
+export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
+  data,
+  today: todayProp,
+  onJumpToDate,
+}) => {
+  const today = todayProp || getTodayStr()
   const thisWeekStart = getWeekStart(today)
 
   const [hoveredWorkdayIdx, setHoveredWorkdayIdx] = useState<number | null>(null)
@@ -179,7 +184,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ data, onJumpToDate
               </p>
             </div>
             <div className="h-5 text-right text-xs text-[var(--text-secondary)] tabular-nums">
-              {hoveredWorkdayIdx !== null ? (
+              {hoveredWorkdayIdx !== null && workdayTrend[hoveredWorkdayIdx] ? (
                 <span>
                   {workdayTrend[hoveredWorkdayIdx].shortDate} ({workdayTrend[hoveredWorkdayIdx].weekday}
                   )：
@@ -274,7 +279,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ data, onJumpToDate
               return (
                 <div
                   key={wk.weekStart}
-                  title={`${wk.label} (${wk.rangeLabel}) · 待办 ${wk.workdayRate ?? '—'}% (${wk.workdayDone}/${wk.workdayTotal}) · 目标 ${wk.goalRate ?? '—'}%`}
+                  title={`${wk.label} (${wk.rangeLabel}) · 待办 ${wk.workdayRate !== null ? `${wk.workdayRate}%` : '—'} (${wk.workdayDone}/${wk.workdayTotal}) · 目标 ${wk.goalRate !== null ? `${wk.goalRate}%` : '—'}`}
                   className="flex h-full flex-1 flex-col items-center justify-end gap-1.5"
                 >
                   <div className="flex h-32 w-full items-end justify-center gap-1 rounded-md bg-[var(--bg-subtle)]/55 px-1.5 py-1">
@@ -387,7 +392,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ data, onJumpToDate
                           onClick={() => onJumpToDate(cell.date)}
                           aria-label={`${cell.date} 已完成 ${cell.done}/${cell.total}`}
                           className={`h-4 w-4 rounded-[3px] transition-transform hover:scale-115 disabled:pointer-events-none ${colorClass} ${
-                            cell.date === today ? 'ring-1.5 ring-blue-500 ring-offset-1 ring-offset-[var(--bg-surface)]' : ''
+                            cell.date === today ? 'ring-2 ring-blue-500 ring-offset-1 ring-offset-[var(--bg-surface)]' : ''
                           }`}
                         />
                       )
@@ -438,30 +443,31 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ data, onJumpToDate
             </div>
           ) : (
             <div className="space-y-3.5">
-              {projectBreakdown.map((item) => (
-                <div key={item.projectId || '__none__'} className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                      <span
-                        className={`h-2 w-2 rounded-full ${PROJECT_COLORS[item.color].dot}`}
+              {projectBreakdown.map((item) => {
+                const colorStyle = PROJECT_COLORS[item.color] || PROJECT_COLORS.slate
+                return (
+                  <div key={item.projectId || '__none__'} className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                        <span className={`h-2 w-2 rounded-full ${colorStyle.dot}`} />
+                        {item.name}
+                      </span>
+                      <span className="text-[var(--text-muted)] tabular-nums">
+                        {item.done}/{item.total} 项 ·{' '}
+                        <strong className="font-semibold text-[var(--text-primary)]">
+                          {item.rate}%
+                        </strong>
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${colorStyle.bar}`}
+                        style={{ width: `${item.rate}%` }}
                       />
-                      {item.name}
-                    </span>
-                    <span className="text-[var(--text-muted)] tabular-nums">
-                      {item.done}/{item.total} 项 ·{' '}
-                      <strong className="font-semibold text-[var(--text-primary)]">
-                        {item.rate}%
-                      </strong>
-                    </span>
+                    </div>
                   </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${PROJECT_COLORS[item.color].bar}`}
-                      style={{ width: `${item.rate}%` }}
-                    />
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>

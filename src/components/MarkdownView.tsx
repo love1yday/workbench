@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react'
-import { Paperclip } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { Image as ImageIcon, Paperclip } from 'lucide-react'
 import type { AttachmentItem } from '../types'
+import { isSafeHttpUrl } from '../utils/fileHelpers'
 
 interface MarkdownViewProps {
   content: string
@@ -18,42 +19,120 @@ interface PrivateImageProps {
   onPreviewAttachment?: (attachment: AttachmentItem) => void
 }
 
+const SAFE_RASTER_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/avif',
+])
+
+const RASTER_EXT_MIMES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
+}
+
+function resolveSafeRasterMime(blobType: string, attMime: string, attName: string): string | null {
+  const normBlob = blobType.split(';')[0].trim().toLowerCase()
+  if (normBlob && normBlob !== 'application/octet-stream') {
+    return SAFE_RASTER_IMAGE_MIMES.has(normBlob) ? normBlob : null
+  }
+  const normAtt = attMime.split(';')[0].trim().toLowerCase()
+  if (normAtt && normAtt !== 'application/octet-stream') {
+    return SAFE_RASTER_IMAGE_MIMES.has(normAtt) ? normAtt : null
+  }
+  const dot = attName.lastIndexOf('.')
+  const ext = dot >= 0 ? attName.slice(dot + 1).toLowerCase() : ''
+  return RASTER_EXT_MIMES[ext] ?? null
+}
+
+function isSvgAttachment(attachment?: AttachmentItem): boolean {
+  if (!attachment) return false
+  return (
+    attachment.mimeType.toLowerCase().includes('svg') ||
+    attachment.name.toLowerCase().endsWith('.svg')
+  )
+}
+
+function unescapeMdLabel(raw: string): string {
+  return raw.replace(/\\([[\]\\])/g, '$1')
+}
+
 const PrivateMarkdownImage: React.FC<PrivateImageProps> = ({
   attachment,
   alt,
   resolveBlob,
   onPreviewAttachment,
 }) => {
-  const [result, setResult] = useState<{ id: string; src: string | null; failed: boolean }>({
-    id: '',
+  const [reloadNonce, setReloadNonce] = useState(0)
+  const [result, setResult] = useState<{
+    key: string
+    src: string | null
+    status: 'loaded' | 'svg' | 'unsupported' | 'failed'
+  }>({
+    key: '',
     src: null,
-    failed: false,
+    status: 'loaded',
   })
 
+  const attachmentRef = useRef(attachment)
   useEffect(() => {
-    if (!attachment || !resolveBlob) return
+    attachmentRef.current = attachment
+  }, [attachment])
+
+  const attId = attachment?.id ?? ''
+  const attKind = attachment?.kind ?? ''
+  const attMime = attachment?.mimeType ?? ''
+  const attName = attachment?.name ?? ''
+  const attGitSha = attachment?.gitSha ?? ''
+  const attRepoPath = attachment?.repoPath ?? ''
+  const svg = isSvgAttachment(attachment)
+  const loadKey = attId ? `${attId}|${attGitSha}|${attRepoPath}|${reloadNonce}` : ''
+
+  useEffect(() => {
+    const current = attachmentRef.current
+    if (!current || !attId || attKind !== 'file' || svg || !resolveBlob) return
     let cancelled = false
     let url: string | null = null
-    const targetId = attachment.id
 
-    void resolveBlob(attachment)
+    void resolveBlob(current)
       .then((blob) => {
         if (cancelled) return
-        url = URL.createObjectURL(blob)
-        setResult({ id: targetId, src: url, failed: false })
+        // Double-check runtime blob MIME to prevent same-origin SVG or non-raster blob URL exposure
+        if (blob.type.toLowerCase().includes('svg')) {
+          setResult({ key: loadKey, src: null, status: 'svg' })
+          return
+        }
+        const safeMime = resolveSafeRasterMime(blob.type, attMime, attName)
+        if (!safeMime) {
+          setResult({ key: loadKey, src: null, status: 'unsupported' })
+          return
+        }
+        const safeBlob = blob.type === safeMime ? blob : new Blob([blob], { type: safeMime })
+        url = URL.createObjectURL(safeBlob)
+        setResult({ key: loadKey, src: url, status: 'loaded' })
       })
       .catch(() => {
-        if (!cancelled) setResult({ id: targetId, src: null, failed: true })
+        if (!cancelled) setResult({ key: loadKey, src: null, status: 'failed' })
       })
 
     return () => {
       cancelled = true
       if (url) URL.revokeObjectURL(url)
     }
-  }, [attachment, resolveBlob])
+  }, [attId, attKind, attMime, attName, attGitSha, attRepoPath, svg, loadKey, resolveBlob])
 
-  const src = attachment && result.id === attachment.id ? result.src : null
-  const failed = Boolean(attachment && result.id === attachment.id && result.failed)
+  const matched = Boolean(loadKey && result.key === loadKey)
+  const src = matched ? result.src : null
+  const runtimeSvg = matched && result.status === 'svg'
+  const unsupported = matched && result.status === 'unsupported'
+  const failed = matched && result.status === 'failed'
 
   if (!attachment) {
     return (
@@ -63,11 +142,31 @@ const PrivateMarkdownImage: React.FC<PrivateImageProps> = ({
     )
   }
 
-  if (failed) {
+  // Never expose same-origin image/svg+xml or non-raster blob URLs inside <img>
+  if (svg || runtimeSvg || unsupported || !resolveBlob) {
     return (
       <button
         type="button"
         onClick={() => onPreviewAttachment?.(attachment)}
+        className="my-1 inline-flex items-center gap-1.5 rounded-lg border border-blue-500/25 bg-blue-500/10 px-2.5 py-1 text-xs font-medium text-blue-700 transition-colors hover:bg-blue-500/20 dark:text-blue-300"
+      >
+        <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+        <span>
+          {svg || runtimeSvg
+            ? `SVG 矢量图：${attachment.name}（点击安全预览）`
+            : unsupported
+              ? `不支持内嵌的图片格式：${attachment.name}（点击查看/下载）`
+              : `图片附件：${attachment.name}`}
+        </span>
+      </button>
+    )
+  }
+
+  if (failed) {
+    return (
+      <button
+        type="button"
+        onClick={() => setReloadNonce((n) => n + 1)}
         className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
       >
         <Paperclip className="h-3.5 w-3.5" />
@@ -102,10 +201,15 @@ interface InlineContext {
   onPreviewAttachment?: (attachment: AttachmentItem) => void
 }
 
+// Deterministic non-overlapping label subpattern supporting single-level nested [...] and escaped \]
+const WB_IMG_RE = /^!\[((?:[^[\]\\]|\\.|\[[^[\]]*\])*)\]\(wb-file:\/\/([^)\s]+)\)$/i
+const WB_LINK_RE = /^\[((?:[^[\]\\]|\\.|\[[^[\]]*\])+)\]\(wb-file:\/\/([^)\s]+)\)$/i
+const EXT_LINK_RE = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/i
+
 function renderInline(text: string, ctx: InlineContext): React.ReactNode[] {
   const nodes: React.ReactNode[] = []
   const pattern =
-    /(!\[[^\]]*\]\(wb-file:\/\/[^)\s]+\)|\[[^\]]+\]\(wb-file:\/\/[^)\s]+\)|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\((https?:\/\/[^)\s]+)\))/g
+    /(!\[(?:[^[\]\\]|\\.|\[[^[\]]*\])*\]\(wb-file:\/\/[^)\s]+\)|\[(?:[^[\]\\]|\\.|\[[^[\]]*\])+\]\(wb-file:\/\/[^)\s]+\)|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/gi
   let lastIndex = 0
   let match: RegExpExecArray | null
   let key = 0
@@ -115,39 +219,37 @@ function renderInline(text: string, ctx: InlineContext): React.ReactNode[] {
       nodes.push(text.slice(lastIndex, match.index))
     }
     const token = match[0]
+    const imgMatch = token.startsWith('![') ? token.match(WB_IMG_RE) : null
+    const wbLinkMatch = !imgMatch && token.startsWith('[') ? token.match(WB_LINK_RE) : null
 
-    if (token.startsWith('![') && token.includes('](wb-file://')) {
-      const m = token.match(/^!\[([^\]]*)\]\(wb-file:\/\/([^)\s]+)\)$/)
-      if (m) {
-        const [, alt, attId] = m
-        nodes.push(
-          <PrivateMarkdownImage
-            key={key++}
-            attachment={ctx.attachmentMap.get(attId)}
-            alt={alt}
-            resolveBlob={ctx.resolveBlob}
-            onPreviewAttachment={ctx.onPreviewAttachment}
-          />,
-        )
-      }
-    } else if (token.startsWith('[') && token.includes('](wb-file://')) {
-      const m = token.match(/^\[([^\]]+)\]\(wb-file:\/\/([^)\s]+)\)$/)
-      if (m) {
-        const [, label, attId] = m
-        const att = ctx.attachmentMap.get(attId)
-        nodes.push(
-          <button
-            key={key++}
-            type="button"
-            disabled={!att}
-            onClick={() => att && ctx.onPreviewAttachment?.(att)}
-            className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 align-baseline text-xs font-medium text-blue-700 transition-colors hover:bg-blue-500/20 disabled:opacity-50 dark:text-blue-300"
-          >
-            <Paperclip className="h-3 w-3 shrink-0" />
-            <span>{att ? att.name : label}</span>
-          </button>,
-        )
-      }
+    if (imgMatch) {
+      const alt = unescapeMdLabel(imgMatch[1])
+      const attId = imgMatch[2]
+      nodes.push(
+        <PrivateMarkdownImage
+          key={key++}
+          attachment={ctx.attachmentMap.get(attId)}
+          alt={alt}
+          resolveBlob={ctx.resolveBlob}
+          onPreviewAttachment={ctx.onPreviewAttachment}
+        />,
+      )
+    } else if (wbLinkMatch) {
+      const label = unescapeMdLabel(wbLinkMatch[1])
+      const attId = wbLinkMatch[2]
+      const att = ctx.attachmentMap.get(attId)
+      nodes.push(
+        <button
+          key={key++}
+          type="button"
+          disabled={!att}
+          onClick={() => att && ctx.onPreviewAttachment?.(att)}
+          className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 align-baseline text-xs font-medium text-blue-700 transition-colors hover:bg-blue-500/20 disabled:opacity-50 dark:text-blue-300"
+        >
+          <Paperclip className="h-3 w-3 shrink-0" />
+          <span>{att ? att.name : label}</span>
+        </button>,
+      )
     } else if (token.startsWith('**') && token.endsWith('**')) {
       nodes.push(
         <strong key={key++} className="font-semibold text-[var(--text-primary)]">
@@ -170,20 +272,22 @@ function renderInline(text: string, ctx: InlineContext): React.ReactNode[] {
         </code>,
       )
     } else if (token.startsWith('[')) {
-      const labelEnd = token.indexOf(']')
-      const label = token.slice(1, labelEnd)
-      const href = match[2]
-      nodes.push(
-        <a
-          key={key++}
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-blue-600 underline decoration-blue-500/40 underline-offset-2 hover:decoration-blue-500 dark:text-blue-400"
-        >
-          {label}
-        </a>,
-      )
+      const extMatch = token.match(EXT_LINK_RE)
+      if (extMatch && isSafeHttpUrl(extMatch[2])) {
+        nodes.push(
+          <a
+            key={key++}
+            href={extMatch[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-blue-600 underline decoration-blue-500/40 underline-offset-2 hover:decoration-blue-500 dark:text-blue-400"
+          >
+            {extMatch[1]}
+          </a>,
+        )
+      } else {
+        nodes.push(token)
+      }
     }
     lastIndex = pattern.lastIndex
   }

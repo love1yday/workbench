@@ -119,7 +119,13 @@ export interface RecurringRule {
   paused: boolean
   skippedDates: string[]
   materializedDates: string[]
+  startDate?: string // Local calendar date YYYY-MM-DD when rule takes effect
   createdAt: string
+}
+
+export interface PendingRepoDelete {
+  repoPath: string
+  gitSha?: string
 }
 
 export interface WorkbenchData {
@@ -134,6 +140,7 @@ export interface WorkbenchData {
   attachments: AttachmentItem[]
   dismissedRolloverDates: string[]
   compressImages?: boolean
+  pendingRepoDeletes?: PendingRepoDelete[]
 }
 
 export interface SyncConfig {
@@ -160,4 +167,5 @@ export interface SyncConflict {
   localData: WorkbenchData
   remoteData: WorkbenchData
   remoteDataSha: string
+  pendingConfig?: SyncConfig
 }

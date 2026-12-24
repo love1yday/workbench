@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
@@ -17,7 +17,7 @@ import {
 } from 'lucide-react'
 import type { SyncConfig, SyncState, WorkbenchData } from '../types'
 import { formatRelativeTime } from '../utils/dates'
-import { downloadJsonBackup } from '../utils/storage'
+import { DEFAULT_SYNC_OWNER, DEFAULT_SYNC_REPO, downloadJsonBackup } from '../utils/storage'
 
 interface SyncSettingsModalProps {
   open: boolean
@@ -57,14 +57,26 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onClearAll,
 }) => {
   const [tokenInput, setTokenInput] = useState(syncConfig.token || '')
-  const [ownerInput, setOwnerInput] = useState(syncConfig.owner || 'love1yday')
-  const [repoInput, setRepoInput] = useState(syncConfig.repo || 'workbench-data')
+  const [ownerInput, setOwnerInput] = useState(syncConfig.owner || DEFAULT_SYNC_OWNER)
+  const [repoInput, setRepoInput] = useState(syncConfig.repo || DEFAULT_SYNC_REPO)
   const [showToken, setShowToken] = useState(false)
   const [showGuide, setShowGuide] = useState(!syncConfig.token)
   const [connecting, setConnecting] = useState(false)
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+  const [syncFeedback, setSyncFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
+  const [localFeedback, setLocalFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose()
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [open, onClose])
 
   const pendingFileCount = useMemo(
     () =>
@@ -80,7 +92,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault()
-    setFeedback(null)
+    setSyncFeedback(null)
     setConnecting(true)
     try {
       const res = await onConnect(tokenInput, ownerInput, repoInput)
@@ -92,9 +104,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
             : res.action === 'conflict'
               ? `已连接 ${res.fullName}，检测到云端与本地数据不一致，请在冲突弹窗中选择`
               : `已连接 ${res.fullName} 并同步本地数据与文件`
-      setFeedback({ type: 'ok', text: label })
+      setSyncFeedback({ type: 'ok', text: label })
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : '连接私有仓库失败' })
+      setSyncFeedback({ type: 'err', text: err instanceof Error ? err.message : '连接私有仓库失败' })
     } finally {
       setConnecting(false)
     }
@@ -103,15 +115,19 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
+    setLocalFeedback(null)
     const reader = new FileReader()
     reader.onload = () => {
       const text = typeof reader.result === 'string' ? reader.result : ''
       const ok = onImportJson(text)
-      setFeedback(
+      setLocalFeedback(
         ok
           ? { type: 'ok', text: `已成功从 ${file.name} 导入工作台数据` }
           : { type: 'err', text: '文件格式无效，请选择本工作台导出的 JSON 备份文件' },
       )
+    }
+    reader.onerror = () => {
+      setLocalFeedback({ type: 'err', text: `读取文件「${file.name}」失败，请检查文件权限后重试` })
     }
     reader.readAsText(file)
     e.target.value = ''
@@ -124,13 +140,19 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     >
       <div
         id="sync-settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="sync-settings-modal-title"
         className="surface-card max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-6 py-4">
           <div className="flex items-center gap-2.5">
             <Lock className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">
+            <h2
+              id="sync-settings-modal-title"
+              className="text-base font-semibold text-[var(--text-primary)]"
+            >
               私有仓库同步与数据管理
             </h2>
           </div>
@@ -179,7 +201,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                         {syncConfig.owner}/{syncConfig.repo}
                       </code>
                       <a
-                        href={`https://github.com/${syncConfig.owner}/${syncConfig.repo}`}
+                        href={`https://github.com/${encodeURIComponent(syncConfig.owner)}/${encodeURIComponent(syncConfig.repo)}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-0.5 text-blue-600 hover:underline dark:text-blue-400"
@@ -204,7 +226,10 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       id="btn-sync-pull"
                       type="button"
                       disabled={syncState === 'syncing'}
-                      onClick={() => void onPull()}
+                      onClick={() => {
+                        setSyncFeedback(null)
+                        void onPull()
+                      }}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     >
                       <RefreshCw
@@ -216,7 +241,10 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       id="btn-sync-push"
                       type="button"
                       disabled={syncState === 'syncing'}
-                      onClick={() => void onPush()}
+                      onClick={() => {
+                        setSyncFeedback(null)
+                        void onPush()
+                      }}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
                     >
                       立即推送
@@ -242,7 +270,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     onClick={() => {
                       onDisconnect()
                       setTokenInput('')
-                      setFeedback({ type: 'ok', text: '已断开私有仓库同步并清除本地 Token' })
+                      setOwnerInput(DEFAULT_SYNC_OWNER)
+                      setRepoInput(DEFAULT_SYNC_REPO)
+                      setShowToken(false)
+                      setShowGuide(true)
+                      setSyncFeedback({ type: 'ok', text: '已断开私有仓库同步并清除本地 Token' })
                     }}
                     className="inline-flex items-center gap-1 text-xs text-rose-600 hover:underline dark:text-rose-400"
                   >
@@ -363,7 +395,10 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       <li>
                         在 <strong>Repository access</strong> 中选择{' '}
                         <strong>Only select repositories</strong>，仅勾选{' '}
-                        <code>{ownerInput || 'love1yday'}/{repoInput || 'workbench-data'}</code>。
+                        <code>
+                          {ownerInput || DEFAULT_SYNC_OWNER}/{repoInput || DEFAULT_SYNC_REPO}
+                        </code>
+                        。
                       </li>
                       <li>
                         在 <strong>Permissions → Repository permissions → Contents</strong> 选择{' '}
@@ -378,16 +413,25 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               </form>
             )}
 
-            {(feedback || syncError) && (
+            {syncError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+              >
+                {syncError}
+              </div>
+            )}
+
+            {syncFeedback && !syncError && (
               <div
                 role="alert"
                 className={`rounded-lg border px-3 py-2 text-xs ${
-                  feedback?.type === 'ok' && !syncError
+                  syncFeedback.type === 'ok'
                     ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                     : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                 }`}
               >
-                {syncError || feedback?.text}
+                {syncFeedback.text}
               </div>
             )}
           </section>
@@ -396,14 +440,21 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
           {/* Local Backup & Dataset Controls */}
           <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">本地备份与数据操作</h3>
+            <div>
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">本地备份与数据操作</h3>
+              {isConnected && (
+                <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  提示：已连接云端仓库时，「加载演示示例数据」或「清空全部本地数据」均会自动暂停云端自动同步，不会覆盖或删除云端私有仓库数据。
+                </p>
+              )}
+            </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <button
                 id="btn-export-json"
                 type="button"
                 onClick={() => {
                   downloadJsonBackup(data)
-                  setFeedback({ type: 'ok', text: '已下载本地 JSON 备份文件' })
+                  setLocalFeedback({ type: 'ok', text: '已下载本地 JSON 备份文件' })
                 }}
                 className="flex items-center justify-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
               >
@@ -434,7 +485,12 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                 onClick={() => {
                   onLoadSample()
                   setConfirmClear(false)
-                  setFeedback({ type: 'ok', text: '已加载一组示例数据（含示例文档与外链），随时可一键清空' })
+                  setLocalFeedback({
+                    type: 'ok',
+                    text: isConnected
+                      ? '已加载示例数据，并已暂停自动同步以免覆盖云端私有仓库'
+                      : '已加载一组示例数据（含示例文档与外链），随时可一键清空',
+                  })
                 }}
                 className="flex items-center justify-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
               >
@@ -450,7 +506,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   className="flex items-center justify-center gap-2 rounded-lg border border-rose-500/25 bg-rose-500/5 px-3.5 py-2.5 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/10 dark:text-rose-400"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  清空全部本地数据
+                  仅清空本机数据与缓存
                 </button>
               ) : (
                 <div className="flex items-center gap-1.5">
@@ -460,11 +516,16 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     onClick={() => {
                       onClearAll()
                       setConfirmClear(false)
-                      setFeedback({ type: 'ok', text: '已清空全部本地数据与本地文件缓存' })
+                      setLocalFeedback({
+                        type: 'ok',
+                        text: isConnected
+                          ? '已清空本机数据与缓存并暂停自动同步（云端私有仓库数据未受影响）'
+                          : '已清空本机数据与本地文件缓存',
+                      })
                     }}
                     className="flex-1 rounded-lg bg-rose-600 px-3 py-2.5 text-xs font-medium text-white hover:bg-rose-700"
                   >
-                    确认清空
+                    确认清空本机
                   </button>
                   <button
                     type="button"
@@ -476,6 +537,25 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                 </div>
               )}
             </div>
+
+            {confirmClear && (
+              <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                说明：仅清空本机缓存并暂停自动同步（不删除云端私有仓库），清空后如需恢复可点击上方「拉取云端」。
+              </p>
+            )}
+
+            {localFeedback && (
+              <div
+                role="alert"
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  localFeedback.type === 'ok'
+                    ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                {localFeedback.text}
+              </div>
+            )}
           </section>
         </div>
       </div>
