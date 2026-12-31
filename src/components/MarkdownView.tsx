@@ -352,7 +352,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       continue
     }
 
-    const headingMatch = line.match(/^(#{1,3})\s+(.*)$/)
+    const headingMatch = line.match(/^(#{1,6})\s+(.*)$/)
     if (headingMatch) {
       const level = headingMatch[1].length
       const text = headingMatch[2]
@@ -368,11 +368,17 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
             {renderInline(text, ctx)}
           </h4>,
         )
-      } else {
+      } else if (level === 3) {
         elements.push(
           <h5 key={key++} className="pt-0.5 text-[13px] font-semibold text-[var(--text-secondary)]">
             {renderInline(text, ctx)}
           </h5>,
+        )
+      } else {
+        elements.push(
+          <h6 key={key++} className="mt-2 mb-1 text-[12px] font-semibold text-[var(--text-primary)]">
+            {renderInline(text, ctx)}
+          </h6>,
         )
       }
       i++
@@ -391,7 +397,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
           className="border-l-2 border-[var(--border-strong)] pl-3 text-[13px] leading-relaxed text-[var(--text-secondary)]"
         >
           {quoteLines.map((ql, idx) => (
-            <p key={idx}>{renderInline(ql, ctx)}</p>
+            <p key={idx} className="break-words">{renderInline(ql, ctx)}</p>
           ))}
         </blockquote>,
       )
@@ -427,7 +433,9 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
               ) : (
                 <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400 dark:bg-zinc-500" />
               )}
-              <span className={item.checked ? 'line-through opacity-65' : ''}>
+              <span
+                className={`min-w-0 break-words ${item.checked ? 'line-through opacity-65' : ''}`}
+              >
                 {renderInline(item.text, ctx)}
               </span>
             </li>
@@ -449,7 +457,9 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
           className="list-decimal space-y-1 pl-5 text-[13.5px] leading-relaxed text-[var(--text-secondary)]"
         >
           {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item, ctx)}</li>
+            <li key={idx} className="break-words">
+              {renderInline(item, ctx)}
+            </li>
           ))}
         </ol>,
       )
@@ -461,13 +471,16 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^(#{1,3}\s+|```|\s*>\s?|\s*[-*]\s+|\s*\d+\.\s+)/.test(lines[i])
+      !/^(#{1,6}\s+|```|\s*>\s?|\s*[-*]\s+|\s*\d+\.\s+)/.test(lines[i])
     ) {
       paraLines.push(lines[i])
       i++
     }
     elements.push(
-      <div key={key++} className="text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+      <div
+        key={key++}
+        className="text-[13.5px] leading-relaxed break-words text-[var(--text-secondary)]"
+      >
         {renderInline(paraLines.join(' '), ctx)}
       </div>,
     )

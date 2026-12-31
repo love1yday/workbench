@@ -26,6 +26,7 @@ type DiffCategoryKey =
   | 'projects'
   | 'recurringRules'
   | 'attachments'
+  | 'assistantMessages'
 
 const DIFF_CATEGORIES: Array<{ key: DiffCategoryKey; label: string }> = [
   { key: 'todos', label: '待办事项' },
@@ -35,6 +36,7 @@ const DIFF_CATEGORIES: Array<{ key: DiffCategoryKey; label: string }> = [
   { key: 'projects', label: '项目标签' },
   { key: 'recurringRules', label: '周期重复任务' },
   { key: 'attachments', label: '资料与附件' },
+  { key: 'assistantMessages', label: 'AI 小助手对话' },
 ]
 
 function formatIsoFull(iso: string): string {
@@ -163,7 +165,7 @@ const ConflictModalInner: React.FC<{
             </div>
           </div>
 
-          {/* Item-level Diff Summary across all 7 categories */}
+          {/* Item-level Diff Summary across all 8 categories */}
           <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2.5">
               <div className="text-xs font-semibold text-[var(--text-primary)] tabular-nums">

@@ -16,6 +16,7 @@ import {
   Target,
   X,
 } from 'lucide-react'
+import { AiAssistantWidget } from './components/AiAssistantWidget'
 import { AnalyticsView } from './components/AnalyticsView'
 import { CommandPalette } from './components/CommandPalette'
 import { ConflictModal } from './components/ConflictModal'
@@ -57,6 +58,7 @@ export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadTheme())
   const [syncModalOpen, setSyncModalOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [assistantOpen, setAssistantOpen] = useState(false)
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null)
   const [highlightTodoId, setHighlightTodoId] = useState<string | null>(null)
   const [inboxInitiallyOpen, setInboxInitiallyOpen] = useState(false)
@@ -258,7 +260,7 @@ export function App() {
 
   const hasOtherDialogOpen = useCallback(() => {
     return Array.from(document.querySelectorAll('[role="dialog"]')).some(
-      (el) => el.id !== 'command-palette-dialog',
+      (el) => el.id !== 'command-palette-dialog' && el.id !== 'ai-assistant-dialog',
     )
   }, [])
 
@@ -653,6 +655,22 @@ export function App() {
         })}
       </nav>
 
+      {/* Local AI Work Assistant (floating launcher & chat card) */}
+      <AiAssistantWidget
+        open={assistantOpen}
+        onOpenChange={setAssistantOpen}
+        data={wb.data}
+        today={today}
+        onAppendMessages={wb.appendAssistantMessages}
+        onClearMessages={wb.clearAssistantMessages}
+        onJumpToDate={handleJumpToDate}
+        onJumpToInbox={handleJumpToInbox}
+        onJumpToWeek={handleJumpToWeek}
+        onPreviewAttachment={setPreviewAttachment}
+        onResolveBlob={wb.resolveAttachmentBlob}
+        onShowNotice={wb.showNotice}
+      />
+
       {/* Global Search & Command Palette (Cmd/Ctrl + K) */}
       {commandPaletteOpen && (
         <CommandPalette
@@ -670,6 +688,7 @@ export function App() {
           onSyncNow={handleQuickSync}
           onOpenSyncSettings={() => setSyncModalOpen(true)}
           onToggleTheme={handleToggleTheme}
+          onOpenAssistant={() => setAssistantOpen(true)}
         />
       )}
 

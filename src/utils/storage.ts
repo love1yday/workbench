@@ -1,4 +1,8 @@
 import type {
+  AssistantCitation,
+  AssistantDeviceSettings,
+  AssistantEngineMode,
+  AssistantMessage,
   AttachmentCategory,
   AttachmentItem,
   AttachmentSyncStatus,
@@ -15,6 +19,8 @@ import type {
   SyncConfig,
   TaskStatus,
   TodoItem,
+  WebGpuMirrorPreset,
+  WebGpuModelKey,
   WeeklyGoal,
   WeeklyRetro,
   WorkbenchData,
@@ -30,10 +36,17 @@ import {
 const DATA_KEY = 'workbench_data_v1'
 const SYNC_KEY = 'workbench_repo_sync_v2'
 const THEME_KEY = 'workbench_theme'
+const ASSISTANT_SETTINGS_KEY = 'workbench_assistant_settings_v1'
 
 export const DEFAULT_SYNC_OWNER = 'love1yday'
 export const DEFAULT_SYNC_REPO = 'workbench-data'
 export const DEFAULT_SYNC_BRANCH = 'main'
+export const MAX_ASSISTANT_MESSAGES = 60
+
+const MAX_ASSISTANT_MESSAGE_CONTENT_LENGTH = 12000
+const MAX_ASSISTANT_CITATIONS_PER_MESSAGE = 12
+const MAX_ASSISTANT_LABEL_LENGTH = 200
+const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434/v1'
 
 const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -51,6 +64,46 @@ const VALID_CATEGORIES = new Set<AttachmentCategory>([
   'other',
   'link',
 ])
+const VALID_ASSISTANT_ENGINES: ReadonlySet<string> = new Set<AssistantEngineMode>([
+  'local_rules',
+  'webgpu',
+  'ollama',
+])
+const VALID_CITATION_KINDS: ReadonlySet<string> = new Set<AssistantCitation['kind']>([
+  'date',
+  'todo',
+  'inbox',
+  'goal',
+  'week',
+  'file',
+])
+const VALID_WEBGPU_MODELS: ReadonlySet<string> = new Set<WebGpuModelKey>([
+  'qwen35-0.8b',
+  'qwen35-2b',
+  'qwen25-1.5b',
+  'qwen25-3b',
+])
+const VALID_WEBGPU_MIRRORS: ReadonlySet<string> = new Set<WebGpuMirrorPreset>([
+  'official',
+  'hf_mirror',
+  'custom',
+])
+
+function isAssistantEngineMode(val: unknown): val is AssistantEngineMode {
+  return typeof val === 'string' && VALID_ASSISTANT_ENGINES.has(val)
+}
+
+function isAssistantCitationKind(val: unknown): val is AssistantCitation['kind'] {
+  return typeof val === 'string' && VALID_CITATION_KINDS.has(val)
+}
+
+function isWebGpuModelKey(val: unknown): val is WebGpuModelKey {
+  return typeof val === 'string' && VALID_WEBGPU_MODELS.has(val)
+}
+
+function isWebGpuMirrorPreset(val: unknown): val is WebGpuMirrorPreset {
+  return typeof val === 'string' && VALID_WEBGPU_MIRRORS.has(val)
+}
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return Boolean(val) && typeof val === 'object' && !Array.isArray(val)
@@ -410,6 +463,71 @@ export function normalizeWorkbenchData(raw: unknown): WorkbenchData | null {
   }
   const pendingRepoDeletes = Array.from(pendingDeleteMap.values())
 
+  const assistantMessageMap = new Map<string, AssistantMessage>()
+  if (Array.isArray(raw.assistantMessages)) {
+    for (const item of raw.assistantMessages) {
+      if (!isPlainObject(item)) continue
+      const id = asNonEmptyString(item.id)?.trim()
+      if (!id) continue
+      const role = item.role === 'user' || item.role === 'assistant' ? item.role : null
+      if (!role) continue
+      if (typeof item.content !== 'string') continue
+      const content = item.content.trim().slice(0, MAX_ASSISTANT_MESSAGE_CONTENT_LENGTH)
+      if (!content) continue
+
+      const msg: AssistantMessage = {
+        id,
+        role,
+        content,
+        createdAt: asIsoString(item.createdAt, nowIso),
+      }
+      if (isAssistantEngineMode(item.engine)) {
+        msg.engine = item.engine
+      }
+      if (typeof item.modelLabel === 'string' && item.modelLabel.trim().length > 0) {
+        msg.modelLabel = item.modelLabel.trim().slice(0, MAX_ASSISTANT_LABEL_LENGTH)
+      }
+      if (Array.isArray(item.citations)) {
+        const citations: AssistantCitation[] = []
+        for (const c of item.citations) {
+          if (citations.length >= MAX_ASSISTANT_CITATIONS_PER_MESSAGE) break
+          if (!isPlainObject(c)) continue
+          if (!isAssistantCitationKind(c.kind)) continue
+          if (typeof c.label !== 'string' || !c.label.trim()) continue
+          const citation: AssistantCitation = {
+            kind: c.kind,
+            label: c.label.trim().slice(0, MAX_ASSISTANT_LABEL_LENGTH),
+          }
+          if (typeof c.date === 'string' && DATE_RE.test(c.date)) {
+            citation.date = c.date
+          }
+          const todoId = asNonEmptyString(c.todoId)
+          if (todoId) {
+            citation.todoId = todoId
+          }
+          if (typeof c.weekStart === 'string' && DATE_RE.test(c.weekStart)) {
+            citation.weekStart = c.weekStart
+          }
+          const attachmentId = asNonEmptyString(c.attachmentId)
+          if (attachmentId) {
+            citation.attachmentId = attachmentId
+          }
+          citations.push(citation)
+        }
+        if (citations.length > 0) {
+          msg.citations = citations
+        }
+      }
+      assistantMessageMap.set(id, msg)
+    }
+  }
+  const assistantMessages = Array.from(assistantMessageMap.values())
+    .sort((a, b) => {
+      const tsDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt)
+      return tsDiff !== 0 ? tsDiff : a.id.localeCompare(b.id)
+    })
+    .slice(-MAX_ASSISTANT_MESSAGES)
+
   const normalized: WorkbenchData = {
     schemaVersion: 1,
     updatedAt: asIsoString(raw.updatedAt, nowIso),
@@ -425,6 +543,9 @@ export function normalizeWorkbenchData(raw: unknown): WorkbenchData | null {
   }
   if (pendingRepoDeletes.length > 0) {
     normalized.pendingRepoDeletes = pendingRepoDeletes
+  }
+  if (assistantMessages.length > 0) {
+    normalized.assistantMessages = assistantMessages
   }
   return normalized
 }
@@ -507,6 +628,69 @@ export function clearSyncConfig(): void {
     localStorage.removeItem(SYNC_KEY)
   } catch {
     // ignore
+  }
+}
+
+export function createDefaultAssistantSettings(): AssistantDeviceSettings {
+  return {
+    mode: 'local_rules',
+    webgpuModelKey: 'qwen35-0.8b',
+    webgpuMirrorPreset: 'official',
+    customHfMirrorUrl: '',
+    idleUnloadMinutes: 5,
+    ollamaBaseUrl: DEFAULT_OLLAMA_BASE_URL,
+    ollamaModel: '',
+    ollamaDisableThinking: true,
+  }
+}
+
+export function loadAssistantSettings(): AssistantDeviceSettings {
+  const defaults = createDefaultAssistantSettings()
+  try {
+    const text = localStorage.getItem(ASSISTANT_SETTINGS_KEY)
+    if (!text) return defaults
+    const parsed: unknown = JSON.parse(text)
+    if (!isPlainObject(parsed)) return defaults
+    return {
+      mode: isAssistantEngineMode(parsed.mode) ? parsed.mode : defaults.mode,
+      webgpuModelKey: isWebGpuModelKey(parsed.webgpuModelKey)
+        ? parsed.webgpuModelKey
+        : defaults.webgpuModelKey,
+      webgpuMirrorPreset: isWebGpuMirrorPreset(parsed.webgpuMirrorPreset)
+        ? parsed.webgpuMirrorPreset
+        : defaults.webgpuMirrorPreset,
+      customHfMirrorUrl:
+        typeof parsed.customHfMirrorUrl === 'string'
+          ? parsed.customHfMirrorUrl.trim()
+          : defaults.customHfMirrorUrl,
+      idleUnloadMinutes:
+        typeof parsed.idleUnloadMinutes === 'number' &&
+        Number.isFinite(parsed.idleUnloadMinutes) &&
+        parsed.idleUnloadMinutes >= 0
+          ? Math.min(1440, Math.round(parsed.idleUnloadMinutes))
+          : defaults.idleUnloadMinutes,
+      ollamaBaseUrl:
+        typeof parsed.ollamaBaseUrl === 'string' && parsed.ollamaBaseUrl.trim()
+          ? parsed.ollamaBaseUrl.trim()
+          : defaults.ollamaBaseUrl,
+      ollamaModel:
+        typeof parsed.ollamaModel === 'string' ? parsed.ollamaModel.trim() : defaults.ollamaModel,
+      ollamaDisableThinking:
+        typeof parsed.ollamaDisableThinking === 'boolean'
+          ? parsed.ollamaDisableThinking
+          : defaults.ollamaDisableThinking,
+    }
+  } catch {
+    return defaults
+  }
+}
+
+export function saveAssistantSettings(settings: AssistantDeviceSettings): boolean {
+  try {
+    localStorage.setItem(ASSISTANT_SETTINGS_KEY, JSON.stringify(settings))
+    return true
+  } catch {
+    return false
   }
 }
 

@@ -1,4 +1,6 @@
 import type {
+  AssistantCitation,
+  AssistantMessage,
   AttachmentItem,
   DailyNote,
   GoalMilestone,
@@ -13,6 +15,7 @@ import type {
   WorkbenchData,
 } from '../types'
 import { describeRuleFrequency } from './dates'
+import { MAX_ASSISTANT_MESSAGES } from './storage'
 
 export interface DiffItemSummary {
   id: string
@@ -34,6 +37,7 @@ export interface WorkbenchDiffSummary {
   projects: CategoryDiff
   recurringRules: CategoryDiff
   attachments: CategoryDiff
+  assistantMessages: CategoryDiff
   totalChanges: number
 }
 
@@ -497,6 +501,89 @@ function diffAttachments(local: AttachmentItem[], remote: AttachmentItem[]): Cat
   return { localOnly, remoteOnly, modified }
 }
 
+function citationsEqual(a?: AssistantCitation[], b?: AssistantCitation[]): boolean {
+  const aa = a || []
+  const bb = b || []
+  if (aa.length !== bb.length) return false
+  for (let i = 0; i < aa.length; i++) {
+    if (
+      aa[i].kind !== bb[i].kind ||
+      aa[i].label !== bb[i].label ||
+      (aa[i].date || '') !== (bb[i].date || '') ||
+      (aa[i].todoId || '') !== (bb[i].todoId || '') ||
+      (aa[i].weekStart || '') !== (bb[i].weekStart || '') ||
+      (aa[i].attachmentId || '') !== (bb[i].attachmentId || '')
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function describeAssistantMessageLabel(msg: AssistantMessage): string {
+  const prefix = msg.role === 'user' ? '我' : '小助手'
+  const clean = msg.content.replace(/\s+/g, ' ').trim()
+  if (!clean) return `${prefix}：空消息`
+  const preview = clean.length > 28 ? `${clean.slice(0, 28)}…` : clean
+  return `${prefix}：${preview}`
+}
+
+function describeAssistantMessageDetail(msg: AssistantMessage): string {
+  const stamp = msg.createdAt.length >= 16 ? msg.createdAt.slice(0, 16).replace('T', ' ') : msg.createdAt
+  return msg.modelLabel ? `${stamp} · ${msg.modelLabel}` : `${stamp} · ${msg.content.trim().length} 字`
+}
+
+function diffAssistantMessages(
+  local: AssistantMessage[],
+  remote: AssistantMessage[],
+): CategoryDiff {
+  const localMap = new Map(local.map((m) => [m.id, m]))
+  const remoteMap = new Map(remote.map((m) => [m.id, m]))
+  const localOnly: DiffItemSummary[] = []
+  const remoteOnly: DiffItemSummary[] = []
+  const modified: DiffItemSummary[] = []
+
+  for (const l of local) {
+    const r = remoteMap.get(l.id)
+    if (!r) {
+      localOnly.push({
+        id: l.id,
+        label: describeAssistantMessageLabel(l),
+        detail: describeAssistantMessageDetail(l),
+      })
+      continue
+    }
+
+    const changes: string[] = []
+    if (l.role !== r.role) changes.push('角色已变更')
+    if (l.content !== r.content) changes.push('内容已修改')
+    if ((l.engine || '') !== (r.engine || '') || (l.modelLabel || '') !== (r.modelLabel || '')) {
+      changes.push('模型信息已变更')
+    }
+    if (!citationsEqual(l.citations, r.citations)) changes.push('引用来源已变更')
+
+    if (changes.length > 0) {
+      modified.push({
+        id: l.id,
+        label: describeAssistantMessageLabel(l),
+        detail: changes.slice(0, 3).join('；'),
+      })
+    }
+  }
+
+  for (const r of remote) {
+    if (!localMap.has(r.id)) {
+      remoteOnly.push({
+        id: r.id,
+        label: describeAssistantMessageLabel(r),
+        detail: describeAssistantMessageDetail(r),
+      })
+    }
+  }
+
+  return { localOnly, remoteOnly, modified }
+}
+
 function countCategoryChanges(cat: CategoryDiff): number {
   return cat.localOnly.length + cat.remoteOnly.length + cat.modified.length
 }
@@ -512,6 +599,10 @@ export function computeWorkbenchDiff(
   const projects = diffProjects(local.projects, remote.projects)
   const recurringRules = diffRecurringRules(local.recurringRules, remote.recurringRules)
   const attachments = diffAttachments(local.attachments, remote.attachments)
+  const assistantMessages = diffAssistantMessages(
+    local.assistantMessages || [],
+    remote.assistantMessages || [],
+  )
 
   const totalChanges =
     countCategoryChanges(todos) +
@@ -520,7 +611,8 @@ export function computeWorkbenchDiff(
     countCategoryChanges(weeklyRetros) +
     countCategoryChanges(projects) +
     countCategoryChanges(recurringRules) +
-    countCategoryChanges(attachments)
+    countCategoryChanges(attachments) +
+    countCategoryChanges(assistantMessages)
 
   return {
     todos,
@@ -530,6 +622,7 @@ export function computeWorkbenchDiff(
     projects,
     recurringRules,
     attachments,
+    assistantMessages,
     totalChanges,
   }
 }
@@ -709,6 +802,44 @@ function mergeAttachmentPair(
     repoPath: primary.repoPath || secondary.repoPath,
     gitSha: primary.gitSha || secondary.gitSha,
   }
+}
+
+function cloneAssistantMessage(msg: AssistantMessage): AssistantMessage {
+  const cloned: AssistantMessage = {
+    id: msg.id,
+    role: msg.role,
+    content: msg.content,
+    createdAt: msg.createdAt,
+  }
+  if (msg.engine !== undefined) cloned.engine = msg.engine
+  if (msg.modelLabel !== undefined) cloned.modelLabel = msg.modelLabel
+  if (msg.citations && msg.citations.length > 0) {
+    cloned.citations = msg.citations.map((c) => ({ ...c }))
+  }
+  return cloned
+}
+
+function pickMergedAssistantMessage(
+  localMsg: AssistantMessage,
+  remoteMsg: AssistantMessage,
+  preferLocal: boolean,
+): AssistantMessage {
+  const lTs = parseTimestamp(localMsg.createdAt)
+  const rTs = parseTimestamp(remoteMsg.createdAt)
+  if (lTs !== rTs) {
+    return cloneAssistantMessage(lTs > rTs ? localMsg : remoteMsg)
+  }
+  const lLen = localMsg.content.trim().length
+  const rLen = remoteMsg.content.trim().length
+  if (lLen !== rLen) {
+    return cloneAssistantMessage(lLen > rLen ? localMsg : remoteMsg)
+  }
+  const lCitations = localMsg.citations?.length || 0
+  const rCitations = remoteMsg.citations?.length || 0
+  if (lCitations !== rCitations) {
+    return cloneAssistantMessage(lCitations > rCitations ? localMsg : remoteMsg)
+  }
+  return cloneAssistantMessage(preferLocal ? localMsg : remoteMsg)
 }
 
 export function mergeWorkbenchData(
@@ -961,6 +1092,30 @@ export function mergeWorkbenchData(
   }
   const mergedPendingDeletes = Array.from(pendingDeleteMap.values())
 
+  // 10. Assistant Messages (union by id, chronological by createdAt then id, capped)
+  const assistantMsgMap = new Map<string, AssistantMessage>()
+  for (const l of local.assistantMessages || []) {
+    const existing = assistantMsgMap.get(l.id)
+    assistantMsgMap.set(
+      l.id,
+      existing ? pickMergedAssistantMessage(existing, l, false) : cloneAssistantMessage(l),
+    )
+  }
+  for (const r of remote.assistantMessages || []) {
+    const existing = assistantMsgMap.get(r.id)
+    assistantMsgMap.set(
+      r.id,
+      existing ? pickMergedAssistantMessage(existing, r, preferLocal) : cloneAssistantMessage(r),
+    )
+  }
+  const mergedAssistantMessages = Array.from(assistantMsgMap.values())
+    .sort((a, b) => {
+      const tsDiff = parseTimestamp(a.createdAt) - parseTimestamp(b.createdAt)
+      if (tsDiff !== 0) return tsDiff
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+    })
+    .slice(-MAX_ASSISTANT_MESSAGES)
+
   const merged: WorkbenchData = {
     schemaVersion: 1,
     updatedAt: new Date().toISOString(),
@@ -976,6 +1131,9 @@ export function mergeWorkbenchData(
   }
   if (mergedPendingDeletes.length > 0) {
     merged.pendingRepoDeletes = mergedPendingDeletes
+  }
+  if (mergedAssistantMessages.length > 0) {
+    merged.assistantMessages = mergedAssistantMessages
   }
   return merged
 }

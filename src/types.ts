@@ -129,6 +129,42 @@ export interface PendingRepoDelete {
   gitSha?: string
 }
 
+export type AssistantEngineMode = 'local_rules' | 'webgpu' | 'ollama'
+
+export type WebGpuModelKey = 'qwen35-0.8b' | 'qwen35-2b' | 'qwen25-1.5b' | 'qwen25-3b'
+
+export type WebGpuMirrorPreset = 'official' | 'hf_mirror' | 'custom'
+
+export interface AssistantCitation {
+  kind: 'date' | 'todo' | 'inbox' | 'goal' | 'week' | 'file'
+  label: string
+  date?: string
+  todoId?: string
+  weekStart?: string
+  attachmentId?: string
+}
+
+export interface AssistantMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  createdAt: string
+  engine?: AssistantEngineMode
+  modelLabel?: string
+  citations?: AssistantCitation[]
+}
+
+export interface AssistantDeviceSettings {
+  mode: AssistantEngineMode
+  webgpuModelKey: WebGpuModelKey
+  webgpuMirrorPreset: WebGpuMirrorPreset
+  customHfMirrorUrl: string
+  idleUnloadMinutes: number // 0 = never auto-unload, default 5
+  ollamaBaseUrl: string // default 'http://127.0.0.1:11434/v1'
+  ollamaModel: string
+  ollamaDisableThinking: boolean
+}
+
 export interface WorkbenchData {
   schemaVersion: 1
   updatedAt: string
@@ -142,6 +178,7 @@ export interface WorkbenchData {
   dismissedRolloverDates: string[]
   compressImages?: boolean
   pendingRepoDeletes?: PendingRepoDelete[]
+  assistantMessages?: AssistantMessage[]
 }
 
 export interface SyncConfig {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
+  AssistantMessage,
   AttachmentItem,
   ConflictResolution,
   DataCommitHistoryItem,
@@ -54,6 +55,7 @@ import {
   isDataEffectivelyEmpty,
   loadLocalData,
   loadSyncConfig,
+  MAX_ASSISTANT_MESSAGES,
   normalizeWorkbenchData,
   saveLocalData,
   saveSyncConfig,
@@ -105,6 +107,7 @@ function hasSameContent(a: WorkbenchData, b: WorkbenchData): boolean {
     attachments: d.attachments,
     dismissedRolloverDates: d.dismissedRolloverDates,
     compressImages: Boolean(d.compressImages),
+    assistantMessages: d.assistantMessages || [],
   })
   return JSON.stringify(strip(a)) === JSON.stringify(strip(b))
 }
@@ -3224,6 +3227,90 @@ export function useWorkbench() {
     [mutateData, pushUndoSnapshot],
   )
 
+  // --- Local AI Assistant Messages ---
+  const appendAssistantMessages = useCallback(
+    (messages: AssistantMessage[]) => {
+      const incoming: AssistantMessage[] = []
+      const fallbackIso = new Date().toISOString()
+      for (const msg of messages) {
+        const id = msg.id.trim()
+        const content = msg.content.trim().slice(0, 12000)
+        if (!id || !content) continue
+        const createdAt =
+          msg.createdAt && Number.isFinite(Date.parse(msg.createdAt))
+            ? msg.createdAt
+            : fallbackIso
+        const clean: AssistantMessage = {
+          id,
+          role: msg.role,
+          content,
+          createdAt,
+        }
+        if (msg.engine) {
+          clean.engine = msg.engine
+        }
+        if (msg.modelLabel && msg.modelLabel.trim()) {
+          clean.modelLabel = msg.modelLabel.trim().slice(0, 200)
+        }
+        if (msg.citations && msg.citations.length > 0) {
+          const cleanedCitations = msg.citations
+            .filter((c) => c.label.trim().length > 0)
+            .slice(0, 12)
+            .map((c) => ({
+              kind: c.kind,
+              label: c.label.trim().slice(0, 200),
+              ...(c.date ? { date: c.date } : {}),
+              ...(c.todoId ? { todoId: c.todoId } : {}),
+              ...(c.weekStart ? { weekStart: c.weekStart } : {}),
+              ...(c.attachmentId ? { attachmentId: c.attachmentId } : {}),
+            }))
+          if (cleanedCitations.length > 0) {
+            clean.citations = cleanedCitations
+          }
+        }
+        incoming.push(clean)
+      }
+      if (incoming.length === 0) return
+
+      mutateData((prev) => {
+        const byId = new Map<string, AssistantMessage>()
+        for (const existing of prev.assistantMessages || []) {
+          byId.set(existing.id, existing)
+        }
+        for (const item of incoming) {
+          byId.set(item.id, item)
+        }
+        const combined = Array.from(byId.values()).sort((a, b) => {
+          const tsA = Date.parse(a.createdAt)
+          const tsB = Date.parse(b.createdAt)
+          const tsDiff = (Number.isFinite(tsA) ? tsA : 0) - (Number.isFinite(tsB) ? tsB : 0)
+          return tsDiff !== 0 ? tsDiff : a.id.localeCompare(b.id)
+        })
+        const capped =
+          combined.length > MAX_ASSISTANT_MESSAGES
+            ? combined.slice(-MAX_ASSISTANT_MESSAGES)
+            : combined
+        return {
+          ...prev,
+          assistantMessages: capped,
+        }
+      })
+    },
+    [mutateData],
+  )
+
+  const clearAssistantMessages = useCallback(() => {
+    if ((dataRef.current.assistantMessages?.length || 0) === 0) return
+    const prevSnapshot = dataRef.current
+    mutateData((prev) => {
+      if (!prev.assistantMessages || prev.assistantMessages.length === 0) return prev
+      const next: WorkbenchData = { ...prev }
+      delete next.assistantMessages
+      return next
+    })
+    pushUndoSnapshot(prevSnapshot, '已清空小助手对话')
+  }, [mutateData, pushUndoSnapshot])
+
   // --- Bulk Data Controls ---
   const loadSampleDataset = useCallback(() => {
     clearPendingPush()
@@ -3369,6 +3456,8 @@ export function useWorkbench() {
     updateProject,
     toggleArchiveProject,
     deleteProject,
+    appendAssistantMessages,
+    clearAssistantMessages,
     loadSampleDataset,
     clearAllData,
     importJsonData,

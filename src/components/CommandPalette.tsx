@@ -22,6 +22,7 @@ import {
   RefreshCw,
   Repeat,
   Search,
+  Sparkles,
   StickyNote,
   Sun,
   Target,
@@ -56,6 +57,7 @@ export interface CommandPaletteProps {
   onSyncNow: () => void
   onOpenSyncSettings: () => void
   onToggleTheme: () => void
+  onOpenAssistant?: () => void
 }
 
 type PaletteFilterTab = 'all' | 'todo' | 'note' | 'weekly' | 'file' | 'command'
@@ -141,6 +143,7 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
   onSyncNow,
   onOpenSyncSettings,
   onToggleTheme,
+  onOpenAssistant,
 }) => {
   const [query, setQuery] = useState('')
   const [filterTab, setFilterTab] = useState<PaletteFilterTab>('all')
@@ -240,6 +243,17 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
       },
     ]
 
+    if (onOpenAssistant) {
+      list.push({
+        id: 'cmd-open-assistant',
+        title: '打开本地 AI 工作小助手',
+        subtitle: '基于工作台记录快速问答、总结周报或启用本地模型',
+        keywords: 'ai assistant chat llm webgpu ollama 助手 问答 总结 本地模型',
+        icon: Sparkles,
+        run: () => onOpenAssistant(),
+      })
+    }
+
     if (isRepoConnected) {
       list.push({
         id: 'cmd-sync-now',
@@ -277,6 +291,7 @@ const CommandPaletteDialog: React.FC<CommandPaletteProps> = ({
     isRepoConnected,
     onJumpToDate,
     onNavigateTab,
+    onOpenAssistant,
     onOpenSyncSettings,
     onSyncNow,
     onToggleTheme,
