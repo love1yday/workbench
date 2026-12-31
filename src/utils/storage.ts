@@ -635,7 +635,7 @@ export function createDefaultAssistantSettings(): AssistantDeviceSettings {
   return {
     mode: 'local_rules',
     webgpuModelKey: 'qwen35-0.8b',
-    webgpuMirrorPreset: 'official',
+    webgpuMirrorPreset: 'hf_mirror',
     customHfMirrorUrl: '',
     idleUnloadMinutes: 5,
     ollamaBaseUrl: DEFAULT_OLLAMA_BASE_URL,

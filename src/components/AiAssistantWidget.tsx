@@ -1051,9 +1051,9 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
                   }
                   className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none disabled:opacity-60"
                 >
-                  <option value="official">Hugging Face 官方</option>
-                  <option value="hf_mirror">国内镜像加速 (hf-mirror)</option>
-                  <option value="custom">自定义 HTTPS 镜像</option>
+                  <option value="hf_mirror">国内直连加速（魔搭社区 ModelScope · 推荐）</option>
+                  <option value="official">Hugging Face 官方（海外直连/代理）</option>
+                  <option value="custom">自定义 HTTPS 镜像（需支持浏览器 CORS）</option>
                 </select>
 
                 {settings.webgpuMirrorPreset === 'custom' && (
@@ -1069,13 +1069,13 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
                           customHfMirrorUrl: e.target.value,
                         }))
                       }
-                      placeholder="https://hf-mirror.com"
+                      placeholder="https://your-cors-mirror.example.com"
                       spellCheck={false}
                       className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none disabled:opacity-60"
                     />
                     {isCustomMirrorInvalid && (
                       <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                        请填写有效的 https:// 镜像地址（不含查询参数或账号信息）
+                        请填写有效的 https:// 镜像地址（需支持浏览器 CORS，不含查询参数或账号信息）
                       </div>
                     )}
                   </div>

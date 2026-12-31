@@ -174,7 +174,8 @@ export async function detectWebGpuCapability(): Promise<WebGpuCapability> {
 }
 
 const HF_OFFICIAL_PREFIX = 'https://huggingface.co/'
-const HF_MIRROR_PREFIX = 'https://hf-mirror.com/'
+const LEGACY_HF_MIRROR_PREFIX = 'https://hf-mirror.com/'
+const MODELSCOPE_MODELS_PREFIX = 'https://modelscope.cn/models/'
 const GITHUB_RAW_MLC_PREFIX =
   'https://raw.githubusercontent.com/mlc-ai/binary-mlc-llm-libs/main/'
 const JSDELIVR_MLC_PREFIX =
@@ -200,6 +201,13 @@ function rewriteModelLibToJsDelivr(modelLib: string): string {
     : modelLib
 }
 
+function rewriteHfToModelScope(modelUrl: string): string {
+  if (!modelUrl.startsWith(HF_OFFICIAL_PREFIX)) return modelUrl
+  const repoPath = modelUrl.slice(HF_OFFICIAL_PREFIX.length).replace(/\/+$/, '')
+  // WebLLM's cleanModelUrl preserves `/resolve/<rev>/` verbatim when already present.
+  return `${MODELSCOPE_MODELS_PREFIX}${repoPath}/resolve/master/`
+}
+
 export function buildWebGpuAppConfig(
   prebuiltConfig: AppConfig,
   mirrorPreset: WebGpuMirrorPreset,
@@ -210,9 +218,7 @@ export function buildWebGpuAppConfig(
       ...prebuiltConfig,
       model_list: prebuiltConfig.model_list.map((record) => ({
         ...record,
-        model: record.model.startsWith(HF_OFFICIAL_PREFIX)
-          ? HF_MIRROR_PREFIX + record.model.slice(HF_OFFICIAL_PREFIX.length)
-          : record.model,
+        model: rewriteHfToModelScope(record.model),
         model_lib: rewriteModelLibToJsDelivr(record.model_lib),
       })),
     }
@@ -485,13 +491,20 @@ function formatWebGpuLoadError(err: unknown, settings: AssistantDeviceSettings):
     lower.includes('failed to fetch') ||
     lower.includes('networkerror') ||
     lower.includes('load failed') ||
+    lower.includes("failed to execute 'add' on 'cache'") ||
+    lower.includes('request failed') ||
     lower.includes('404') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
     lower.includes('cors')
   ) {
     if (settings.webgpuMirrorPreset === 'official') {
-      return '下载模型权重失败（网络连接受限或超时）。建议将镜像源切换为「国内镜像（HF-Mirror）」后重试。'
+      return '下载模型权重失败（Hugging Face 连接受限、超时或被拦截）。建议将下载源切换为「国内直连加速（魔搭社区 ModelScope）」后重试。'
     }
-    return `下载模型权重失败，请检查网络连接或镜像源配置（${rawMessage || '网络异常'}）。`
+    if (settings.webgpuMirrorPreset === 'hf_mirror') {
+      return `从魔搭社区下载模型权重失败（${rawMessage || '网络/跨域异常'}）。请检查网络或尝试切换为「Hugging Face 官方（需代理）」后重试。`
+    }
+    return `自定义镜像下载失败（镜像不可达或未返回浏览器 CORS 头：${rawMessage || '网络异常'}）。建议切回「国内直连加速（魔搭社区 ModelScope）」重试。`
   }
 
   if (
@@ -517,7 +530,7 @@ export async function loadWebGpuModel(
     settings.webgpuMirrorPreset === 'custom' &&
     !normalizeHttpsMirrorUrl(settings.customHfMirrorUrl)
   ) {
-    const error = '自定义镜像地址无效，请填写有效的 https:// 地址（例如 https://hf-mirror.com）。'
+    const error = '自定义镜像地址无效，请填写有效的 https:// 地址（需支持浏览器 CORS）。'
     if (!engineInstance) {
       setState({
         status: 'error',
@@ -641,11 +654,110 @@ export async function loadWebGpuModel(
         return { ok: false, error: '模型加载已取消。' }
       }
 
-      const appConfig = buildWebGpuAppConfig(
+      let appConfig = buildWebGpuAppConfig(
         webllm.prebuiltAppConfig,
         settings.webgpuMirrorPreset,
         settings.customHfMirrorUrl,
       )
+
+      const alreadyCached = await webllm.hasModelInCache(modelId, appConfig).catch(() => false)
+      if (myEpoch !== activeLoadEpoch) {
+        return { ok: false, error: '模型加载已取消。' }
+      }
+
+      if (!alreadyCached) {
+        const targetRecord = appConfig.model_list.find((r) => r.model_id === modelId)
+        if (targetRecord) {
+          setState({
+            status: 'loading',
+            modelKey: settings.webgpuModelKey,
+            modelId,
+            progress: 0.02,
+            progressText: '正在检测模型源连通性…',
+            error: undefined,
+            autoUnloadedNotice: undefined,
+          })
+
+          const baseModelUrl = targetRecord.model.endsWith('/')
+            ? targetRecord.model
+            : `${targetRecord.model}/`
+          const configBase = /.+\/resolve\/.+\//.test(baseModelUrl)
+            ? baseModelUrl
+            : `${baseModelUrl}resolve/main/`
+          const configUrl = new URL('mlc-chat-config.json', configBase).href
+
+          const probeWithTimeout = async (url: string, method: 'GET' | 'HEAD'): Promise<Response> => {
+            const ctrl = new AbortController()
+            const timer = setTimeout(() => ctrl.abort(), 10_000)
+            try {
+              const fetchPromise = fetch(url, { method, cache: 'no-store', signal: ctrl.signal })
+              fetchPromise.catch(() => {})
+              return await Promise.race([fetchPromise, cancelPromise])
+            } finally {
+              clearTimeout(timer)
+            }
+          }
+
+          let configHost = configUrl
+          try {
+            configHost = new URL(configUrl).host
+          } catch {
+            // keep full url
+          }
+          try {
+            const cfgRes = await probeWithTimeout(configUrl, 'GET')
+            void cfgRes.body?.cancel().catch(() => {})
+            if (!cfgRes.ok) {
+              throw new Error(`模型源（${configHost}）返回 HTTP ${cfgRes.status}`)
+            }
+          } catch (probeErr) {
+            if (myEpoch !== activeLoadEpoch) {
+              return { ok: false, error: '模型加载已取消。' }
+            }
+            const msg = probeErr instanceof Error ? probeErr.message : String(probeErr || '')
+            throw new Error(
+              msg.includes('HTTP ')
+                ? msg
+                : `无法连接模型源（${configHost}），可能受网络或浏览器 CORS 限制（${msg || 'Request failed'}）`,
+            )
+          }
+
+          // Probe WASM library and auto-fallback between jsDelivr and GitHub raw if one is unreachable
+          const altModelLib = targetRecord.model_lib.startsWith(JSDELIVR_MLC_PREFIX)
+            ? GITHUB_RAW_MLC_PREFIX + targetRecord.model_lib.slice(JSDELIVR_MLC_PREFIX.length)
+            : targetRecord.model_lib.startsWith(GITHUB_RAW_MLC_PREFIX)
+              ? JSDELIVR_MLC_PREFIX + targetRecord.model_lib.slice(GITHUB_RAW_MLC_PREFIX.length)
+              : null
+
+          if (altModelLib) {
+            let primaryOk = false
+            try {
+              const wasmRes = await probeWithTimeout(targetRecord.model_lib, 'HEAD')
+              primaryOk = wasmRes.ok
+            } catch {
+              primaryOk = false
+            }
+            if (myEpoch !== activeLoadEpoch) {
+              return { ok: false, error: '模型加载已取消。' }
+            }
+            if (!primaryOk) {
+              try {
+                const altRes = await probeWithTimeout(altModelLib, 'HEAD')
+                if (altRes.ok) {
+                  appConfig = {
+                    ...appConfig,
+                    model_list: appConfig.model_list.map((r) =>
+                      r.model_id === modelId ? { ...r, model_lib: altModelLib } : r,
+                    ),
+                  }
+                }
+              } catch {
+                // let WebLLM surface detailed error if both fail
+              }
+            }
+          }
+        }
+      }
 
       const worker = new Worker(
         new URL('../workers/webllmWorker.ts', import.meta.url),
@@ -867,12 +979,13 @@ export async function clearWebGpuModelCache(
   const appConfigs: AppConfig[] = [
     buildWebGpuAppConfig(webllm.prebuiltAppConfig, 'official', ''),
     buildWebGpuAppConfig(webllm.prebuiltAppConfig, 'hf_mirror', ''),
+    buildWebGpuAppConfig(webllm.prebuiltAppConfig, 'custom', LEGACY_HF_MIRROR_PREFIX.slice(0, -1)),
   ]
   const cleanCustomMirror = normalizeHttpsMirrorUrl(settings.customHfMirrorUrl)
   if (
     cleanCustomMirror &&
     `${cleanCustomMirror}/` !== HF_OFFICIAL_PREFIX &&
-    `${cleanCustomMirror}/` !== HF_MIRROR_PREFIX
+    `${cleanCustomMirror}/` !== LEGACY_HF_MIRROR_PREFIX
   ) {
     appConfigs.push(
       buildWebGpuAppConfig(webllm.prebuiltAppConfig, 'custom', cleanCustomMirror),
