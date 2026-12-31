@@ -1022,14 +1022,27 @@ export interface LlmChatMessage {
   content: string
 }
 
-const SYSTEM_PROMPT = [
-  '你是用户的「个人工作台」本地隐私小助手，所有工作数据仅在用户设备本地处理。',
-  '请严格遵守以下准则：',
-  '1. 只能依据【检索到的工作记录】回答问题，严禁编造任何未出现的日期、任务、数字、项目或文件内容。',
-  '2. 如果检索结果中没有匹配信息，请直接明确告知「工作台中暂无相关记录」，不要猜测或虚构。',
-  '3. 优先给出准确结论与关键要点，使用简洁清晰的中文 Markdown（可用简短列表），避免冗长套话。',
-  '4. 所有时间判断必须以【当前日期】及记录中标注的日期为准。',
+const SYSTEM_PROMPT_WITH_RECORDS = [
+  '你是用户的「个人工作台」中文助手，擅长根据工作台记录总结进展、梳理待办和给出具体推进建议。',
+  '系统已经为你检索到准确的工作记录，请直接依据这些记录用中文回答用户问题：',
+  '- 准确列出记录中的具体任务名称、完成状态、目标进度、笔记或附件要点；',
+  '- 如果用户询问“怎么完成”“下一步怎么做”等，请紧扣这些具体任务给出清晰可执行的建议；',
+  '- 语言简洁自然，可用简短 Markdown 要点列表，不要凭空编造记录之外的任务或日期。',
 ].join('\n')
+
+const SYSTEM_PROMPT_NO_RECORDS = [
+  '你是用户的「个人工作台」中文助手。',
+  '本次未在工作台中检索到直接匹配的记录。请用友好简洁的中文如实说明未找到对应记录，并简要给出通用建议或提示用户换个日期/关键词查询，不要编造任务。',
+].join('\n')
+
+const FALSE_REFUSAL_PATTERN =
+  /^(?:很抱歉[，,]?\s*)?(?:当前)?(?:个人)?工作台中?(?:暂时)?(?:暂无|没有|未找到|未检索到|查不到|不存在).{0,16}(?:记录|数据|信息|内容|目标|待办|事项)[。！!.\s]*$/
+
+export function isShortFalseRefusal(text: string): boolean {
+  const clean = text.trim()
+  if (!clean || clean.length > 60) return false
+  return FALSE_REFUSAL_PATTERN.test(clean)
+}
 
 function truncateText(text: string, maxChars: number): string {
   const clean = text.trim()
@@ -1069,46 +1082,65 @@ export function buildGroundedChatMessages(params: {
   question: string
   today: string
   promptContext: string
+  matchedCount?: number
   history: Array<{ role: 'user' | 'assistant'; content: string }>
   maxHistoryTurns?: number
   maxHistoryTurnChars?: number
   maxContextChars?: number
   maxQuestionChars?: number
 }): LlmChatMessage[] {
-  const maxHistoryTurns = params.maxHistoryTurns ?? 4
-  const maxHistoryTurnChars = params.maxHistoryTurnChars ?? 240
+  const maxHistoryTurns = params.maxHistoryTurns ?? 2
+  const maxHistoryTurnChars = params.maxHistoryTurnChars ?? 220
   const maxContextChars = params.maxContextChars ?? 2600
   const maxQuestionChars = params.maxQuestionChars ?? 500
+  const hasRecords = (params.matchedCount ?? 1) > 0 && params.promptContext.trim().length > 0
 
-  const messages: LlmChatMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }]
+  const messages: LlmChatMessage[] = [
+    { role: 'system', content: hasRecords ? SYSTEM_PROMPT_WITH_RECORDS : SYSTEM_PROMPT_NO_RECORDS },
+  ]
 
-  const recentHistory = params.history
-    .filter((item) => item.content.trim().length > 0)
-    .slice(-maxHistoryTurns)
-
-  for (const turn of recentHistory) {
-    const sanitized = stripThinkTags(turn.content)
+  // Filter out short refusal replies from history so small 0.8B models never enter a refusal loop
+  const cleanHistory: Array<{ role: 'user' | 'assistant'; content: string }> = []
+  for (const item of params.history) {
+    const sanitized = stripThinkTags(item.content).trim()
     if (!sanitized) continue
+    if (item.role === 'assistant' && isShortFalseRefusal(sanitized)) {
+      if (cleanHistory.length > 0 && cleanHistory[cleanHistory.length - 1].role === 'user') {
+        cleanHistory.pop()
+      }
+      continue
+    }
+    cleanHistory.push({ role: item.role, content: sanitized })
+  }
+
+  for (const turn of cleanHistory.slice(-maxHistoryTurns)) {
     messages.push({
       role: turn.role,
-      content: truncateText(sanitized, maxHistoryTurnChars),
+      content: truncateText(turn.content, maxHistoryTurnChars),
     })
   }
 
   const safeContext = truncateText(params.promptContext, maxContextChars)
   const safeQuestion = truncateText(params.question, maxQuestionChars)
 
-  const userPrompt = [
-    `【当前日期】${params.today}`,
-    '',
-    '【检索到的工作记录】',
-    safeContext || '（未检索到匹配的工作记录）',
-    '',
-    '【用户问题】',
-    safeQuestion,
-    '',
-    '请严格仅依据上述检索到的工作记录，用中文简明准确地回答。',
-  ].join('\n')
+  const userPrompt = hasRecords
+    ? [
+        `当前日期：${params.today}`,
+        '',
+        '以下是已从工作台检索到的真实工作记录：',
+        '---',
+        safeContext,
+        '---',
+        '',
+        `我的问题：${safeQuestion}`,
+        '请直接结合上面的工作记录用中文回答，不要忽略里面的具体事项。',
+      ].join('\n')
+    : [
+        `当前日期：${params.today}`,
+        '',
+        '检索说明：工作台中暂无与该问题直接匹配的工作记录。',
+        `我的问题：${safeQuestion}`,
+      ].join('\n')
 
   messages.push({
     role: 'user',
@@ -1132,6 +1164,7 @@ export interface StreamLlmReplyParams {
   question: string
   today: string
   promptContext: string
+  matchedCount?: number
   history: Array<{ role: 'user' | 'assistant'; content: string }>
   signal?: AbortSignal
   onToken: (fullVisibleText: string) => void
@@ -1158,13 +1191,15 @@ export async function streamWebGpuReply(params: StreamLlmReplyParams): Promise<s
 
   const engine = engineInstance
   const modelOption = getWebGpuModelOption(params.settings.webgpuModelKey)
+  const isTinyModel = params.settings.webgpuModelKey === 'qwen35-0.8b'
   const messages: ChatCompletionMessageParam[] = buildGroundedChatMessages({
     question: params.question,
     today: params.today,
     promptContext: params.promptContext,
+    matchedCount: params.matchedCount,
     history: params.history,
-    maxHistoryTurns: 4,
-    maxHistoryTurnChars: 240,
+    maxHistoryTurns: isTinyModel ? 2 : 4,
+    maxHistoryTurnChars: isTinyModel ? 180 : 240,
     maxContextChars: 2600,
     maxQuestionChars: 500,
   })
@@ -1172,7 +1207,9 @@ export async function streamWebGpuReply(params: StreamLlmReplyParams): Promise<s
   const request: ChatCompletionRequestStreaming = {
     messages,
     stream: true,
-    temperature: 0.25,
+    temperature: modelOption.isQwen3Family ? 0.55 : 0.35,
+    top_p: 0.9,
+    repetition_penalty: 1.05,
     max_tokens: 768,
     ...(modelOption.isQwen3Family ? { extra_body: { enable_thinking: false } } : {}),
   }
@@ -1517,6 +1554,7 @@ export async function streamOllamaReply(params: StreamLlmReplyParams): Promise<s
     question: params.question,
     today: params.today,
     promptContext: params.promptContext,
+    matchedCount: params.matchedCount,
     history: params.history,
     maxHistoryTurns: 4,
     maxHistoryTurnChars: 400,
@@ -1528,7 +1566,7 @@ export async function streamOllamaReply(params: StreamLlmReplyParams): Promise<s
     model,
     messages,
     stream: true,
-    temperature: 0.25,
+    temperature: 0.4,
     max_tokens: 1024,
   }
 

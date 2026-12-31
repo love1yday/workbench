@@ -55,6 +55,7 @@ import {
   getWebGpuModelOption,
   getWebGpuState,
   isAbortError,
+  isShortFalseRefusal,
   loadWebGpuModel,
   normalizeHttpsMirrorUrl,
   normalizeLocalLlmBaseUrl,
@@ -469,6 +470,7 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
           question: query,
           today,
           promptContext: retrieved.promptContext,
+          matchedCount: retrieved.matchedCount,
           history: recentHistory,
           signal: controller.signal,
           onToken: (fullVisibleText) => {
@@ -483,13 +485,19 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
         if (!isMountedRef.current) return
 
         const cleanedFinal = finalText.trim()
+        const isBogusRefusal = retrieved.matchedCount > 0 && isShortFalseRefusal(cleanedFinal)
+        const useFallback = !cleanedFinal || isBogusRefusal
         const assistantMsg: AssistantMessage = {
           id: uid('msg'),
           role: 'assistant',
-          content: cleanedFinal || retrieved.instantReply,
+          content: useFallback ? retrieved.instantReply : cleanedFinal,
           createdAt: makeAssistantTimestamp(),
-          engine: cleanedFinal ? engine : 'local_rules',
-          modelLabel: cleanedFinal ? modelLabel : '本地检索（模型返回空结果）',
+          engine: useFallback ? 'local_rules' : engine,
+          modelLabel: useFallback
+            ? isBogusRefusal
+              ? '本地检索（已修正小模型误判）'
+              : '本地检索（模型返回空结果）'
+            : modelLabel,
           citations: retrieved.citations.length > 0 ? retrieved.citations : undefined,
         }
         onAppendMessages([userMsg, assistantMsg])
