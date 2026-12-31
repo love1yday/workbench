@@ -1027,6 +1027,7 @@ const SYSTEM_PROMPT_WITH_RECORDS = [
   '系统已经为你检索到准确的工作记录，请直接依据这些记录用中文回答用户问题：',
   '- 准确列出记录中的具体任务名称、完成状态、目标进度、笔记或附件要点；',
   '- 如果用户询问“怎么完成”“下一步怎么做”等，请紧扣这些具体任务给出清晰可执行的建议；',
+  '- 概括核心结论与事项名称即可，不要逐字抄录 JSON/接口参数等技术细节，确保每次回答完整收尾。',
   '- 语言简洁自然，可用简短 Markdown 要点列表，不要凭空编造记录之外的任务或日期。',
 ].join('\n')
 
@@ -1034,6 +1035,22 @@ const SYSTEM_PROMPT_NO_RECORDS = [
   '你是用户的「个人工作台」中文助手。',
   '本次未在工作台中检索到直接匹配的记录。请用友好简洁的中文如实说明未找到对应记录，并简要给出通用建议或提示用户换个日期/关键词查询，不要编造任务。',
 ].join('\n')
+
+const WEBGPU_CONTEXT_WINDOW_TOKENS = 4096
+const WEBGPU_MIN_MAX_TOKENS = 512
+const WEBGPU_TARGET_MAX_TOKENS = 1536
+const WEBGPU_TEMPLATE_TOKEN_BUFFER = 160
+const OLLAMA_MAX_TOKENS = 1536
+const CONTINUATION_ASSISTANT_MAX_CHARS = 500
+
+export const LENGTH_LIMIT_NOTICE =
+  '\n\n*（回答较长已达单次输出上限，可发送「继续」或缩小提问范围）*'
+
+const TRAILING_STATUS_NOTICE_RE =
+  /\n\n\*(?:（(?:回答较长已达单次输出上限，可发送「继续」或缩小提问范围|已停止生成)）)\*\s*$/
+
+const CONTINUATION_QUESTION_RE =
+  /^(?:请|麻烦|帮我)?(?:(?:继续|接着)(?:上面|刚才|上一段|上一条|上次)?的?(?:说完|写完|讲完|回答|补充|输出|往下|往后|说|写|讲)?(?:内容|回答|结论|部分|完整|一下|吧)?|未完待续|往下说|下面呢|后面呢|补充完整|continue)[。！!？?~～\s]*$/i
 
 const FALSE_REFUSAL_PATTERN =
   /^(?:很抱歉[，,]?\s*)?(?:当前)?(?:个人)?工作台中?(?:暂时)?(?:暂无|没有|未找到|未检索到|查不到|不存在).{0,16}(?:记录|数据|信息|内容|目标|待办|事项)[。！!.\s]*$/
@@ -1044,10 +1061,44 @@ export function isShortFalseRefusal(text: string): boolean {
   return FALSE_REFUSAL_PATTERN.test(clean)
 }
 
+export function isContinuationQuestion(question: string): boolean {
+  const trimmed = question.trim()
+  if (!trimmed || trimmed.length > 24) return false
+  return CONTINUATION_QUESTION_RE.test(trimmed)
+}
+
+export function computeSafeWebGpuMaxTokens(
+  messages: ReadonlyArray<Pick<LlmChatMessage, 'content'>>,
+): number {
+  let totalPromptChars = 0
+  for (const msg of messages) {
+    totalPromptChars += msg.content.length
+  }
+  const estimatedInputTokens =
+    Math.ceil(totalPromptChars * 0.95) + WEBGPU_TEMPLATE_TOKEN_BUFFER
+  return Math.max(
+    WEBGPU_MIN_MAX_TOKENS,
+    Math.min(WEBGPU_TARGET_MAX_TOKENS, WEBGPU_CONTEXT_WINDOW_TOKENS - estimatedInputTokens),
+  )
+}
+
+function appendLengthLimitNotice(visibleText: string, finishReason: string | null): string {
+  if (finishReason === 'length' && visibleText.length > 0) {
+    return `${visibleText}${LENGTH_LIMIT_NOTICE}`
+  }
+  return visibleText
+}
+
 function truncateText(text: string, maxChars: number): string {
   const clean = text.trim()
   if (clean.length <= maxChars) return clean
   return `${clean.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
+function truncateTailText(text: string, maxChars: number): string {
+  const clean = text.trim()
+  if (clean.length <= maxChars) return clean
+  return `…${clean.slice(-Math.max(1, maxChars - 1))}`
 }
 
 export function stripThinkTags(text: string): string {
@@ -1095,14 +1146,13 @@ export function buildGroundedChatMessages(params: {
   const maxQuestionChars = params.maxQuestionChars ?? 500
   const hasRecords = (params.matchedCount ?? 1) > 0 && params.promptContext.trim().length > 0
 
-  const messages: LlmChatMessage[] = [
-    { role: 'system', content: hasRecords ? SYSTEM_PROMPT_WITH_RECORDS : SYSTEM_PROMPT_NO_RECORDS },
-  ]
-
   // Filter out short refusal replies from history so small 0.8B models never enter a refusal loop
   const cleanHistory: Array<{ role: 'user' | 'assistant'; content: string }> = []
   for (const item of params.history) {
-    const sanitized = stripThinkTags(item.content).trim()
+    let sanitized = stripThinkTags(item.content).trim()
+    if (item.role === 'assistant') {
+      sanitized = sanitized.replace(TRAILING_STATUS_NOTICE_RE, '').trim()
+    }
     if (!sanitized) continue
     if (item.role === 'assistant' && isShortFalseRefusal(sanitized)) {
       if (cleanHistory.length > 0 && cleanHistory[cleanHistory.length - 1].role === 'user') {
@@ -1113,34 +1163,71 @@ export function buildGroundedChatMessages(params: {
     cleanHistory.push({ role: item.role, content: sanitized })
   }
 
-  for (const turn of cleanHistory.slice(-maxHistoryTurns)) {
+  const recentHistory = cleanHistory.slice(-maxHistoryTurns)
+  const isContinuation = isContinuationQuestion(params.question)
+  let lastAssistantIdx = -1
+  for (let i = recentHistory.length - 1; i >= 0; i--) {
+    if (recentHistory[i].role === 'assistant') {
+      lastAssistantIdx = i
+      break
+    }
+  }
+  const isContinuingPreviousReply = isContinuation && lastAssistantIdx >= 0
+
+  const messages: LlmChatMessage[] = [
+    {
+      role: 'system',
+      content:
+        hasRecords || isContinuingPreviousReply
+          ? SYSTEM_PROMPT_WITH_RECORDS
+          : SYSTEM_PROMPT_NO_RECORDS,
+    },
+  ]
+
+  const continuationAssistantMaxChars = Math.max(
+    maxHistoryTurnChars,
+    CONTINUATION_ASSISTANT_MAX_CHARS,
+  )
+  for (let i = 0; i < recentHistory.length; i++) {
+    const turn = recentHistory[i]
+    const content =
+      isContinuingPreviousReply && i === lastAssistantIdx
+        ? truncateTailText(turn.content, continuationAssistantMaxChars)
+        : truncateText(turn.content, maxHistoryTurnChars)
     messages.push({
       role: turn.role,
-      content: truncateText(turn.content, maxHistoryTurnChars),
+      content,
     })
   }
 
   const safeContext = truncateText(params.promptContext, maxContextChars)
   const safeQuestion = truncateText(params.question, maxQuestionChars)
 
-  const userPrompt = hasRecords
+  const userPrompt = isContinuingPreviousReply
     ? [
         `当前日期：${params.today}`,
         '',
-        '以下是已从工作台检索到的真实工作记录：',
-        '---',
-        safeContext,
-        '---',
-        '',
         `我的问题：${safeQuestion}`,
-        '请直接结合上面的工作记录用中文回答，不要忽略里面的具体事项。',
+        '请直接接着你上一条回答未说完的部分继续补充完整，不要重复已经说过的内容，并确保完整收尾。',
       ].join('\n')
-    : [
-        `当前日期：${params.today}`,
-        '',
-        '检索说明：工作台中暂无与该问题直接匹配的工作记录。',
-        `我的问题：${safeQuestion}`,
-      ].join('\n')
+    : hasRecords
+      ? [
+          `当前日期：${params.today}`,
+          '',
+          '以下是已从工作台检索到的真实工作记录：',
+          '---',
+          safeContext,
+          '---',
+          '',
+          `我的问题：${safeQuestion}`,
+          '请直接结合上面的工作记录用中文回答，不要忽略里面的具体事项。',
+        ].join('\n')
+      : [
+          `当前日期：${params.today}`,
+          '',
+          '检索说明：工作台中暂无与该问题直接匹配的工作记录。',
+          `我的问题：${safeQuestion}`,
+        ].join('\n')
 
   messages.push({
     role: 'user',
@@ -1192,7 +1279,7 @@ export async function streamWebGpuReply(params: StreamLlmReplyParams): Promise<s
   const engine = engineInstance
   const modelOption = getWebGpuModelOption(params.settings.webgpuModelKey)
   const isTinyModel = params.settings.webgpuModelKey === 'qwen35-0.8b'
-  const messages: ChatCompletionMessageParam[] = buildGroundedChatMessages({
+  const groundedMessages = buildGroundedChatMessages({
     question: params.question,
     today: params.today,
     promptContext: params.promptContext,
@@ -1203,6 +1290,8 @@ export async function streamWebGpuReply(params: StreamLlmReplyParams): Promise<s
     maxContextChars: 2600,
     maxQuestionChars: 500,
   })
+  const safeMaxTokens = computeSafeWebGpuMaxTokens(groundedMessages)
+  const messages: ChatCompletionMessageParam[] = groundedMessages
 
   const request: ChatCompletionRequestStreaming = {
     messages,
@@ -1210,7 +1299,7 @@ export async function streamWebGpuReply(params: StreamLlmReplyParams): Promise<s
     temperature: modelOption.isQwen3Family ? 0.55 : 0.35,
     top_p: 0.9,
     repetition_penalty: 1.05,
-    max_tokens: 768,
+    max_tokens: safeMaxTokens,
     ...(modelOption.isQwen3Family ? { extra_body: { enable_thinking: false } } : {}),
   }
 
@@ -1248,6 +1337,7 @@ export async function streamWebGpuReply(params: StreamLlmReplyParams): Promise<s
 
   let rawText = ''
   let lastEmitted = ''
+  let lastFinishReason: string | null = null
   let activeIter: AsyncIterator<ChatCompletionChunk> | null = null
 
   const closeActiveIteratorNonBlocking = () => {
@@ -1293,7 +1383,11 @@ export async function streamWebGpuReply(params: StreamLlmReplyParams): Promise<s
         activeIter = null
         break
       }
-      const delta = step.value.choices[0]?.delta?.content
+      const firstChoice = step.value.choices?.[0]
+      if (firstChoice?.finish_reason) {
+        lastFinishReason = firstChoice.finish_reason
+      }
+      const delta = firstChoice?.delta?.content
       if (delta) {
         rawText += delta
         const visible = stripThinkTags(rawText)
@@ -1311,7 +1405,7 @@ export async function streamWebGpuReply(params: StreamLlmReplyParams): Promise<s
       throw genCancelError
     }
 
-    const finalText = stripThinkTags(rawText).trim()
+    const finalText = appendLengthLimitNotice(stripThinkTags(rawText).trim(), lastFinishReason)
     if (finalText !== lastEmitted) {
       params.onToken(finalText)
     }
@@ -1533,6 +1627,20 @@ function extractDeltaContentFromChunk(payload: unknown): string {
   return ''
 }
 
+function extractFinishReasonFromChunk(payload: unknown): string | null {
+  if (!isRecord(payload)) return null
+  if (Array.isArray(payload.choices) && payload.choices.length > 0) {
+    const first = payload.choices[0]
+    if (isRecord(first) && typeof first.finish_reason === 'string' && first.finish_reason) {
+      return first.finish_reason
+    }
+  }
+  if (typeof payload.done_reason === 'string' && payload.done_reason) {
+    return payload.done_reason
+  }
+  return null
+}
+
 export async function streamOllamaReply(params: StreamLlmReplyParams): Promise<string> {
   if (params.signal?.aborted) {
     throw createAbortError()
@@ -1567,7 +1675,7 @@ export async function streamOllamaReply(params: StreamLlmReplyParams): Promise<s
     messages,
     stream: true,
     temperature: 0.4,
-    max_tokens: 1024,
+    max_tokens: OLLAMA_MAX_TOKENS,
   }
 
   const isOllama = isLikelyOllamaEndpoint(baseUrl)
@@ -1642,7 +1750,8 @@ export async function streamOllamaReply(params: StreamLlmReplyParams): Promise<s
   if (contentType.includes('application/json')) {
     const payload: unknown = await res.json()
     const raw = extractDeltaContentFromChunk(payload)
-    const finalText = stripThinkTags(raw).trim()
+    const finishReason = extractFinishReasonFromChunk(payload)
+    const finalText = appendLengthLimitNotice(stripThinkTags(raw).trim(), finishReason)
     params.onToken(finalText)
     return finalText
   }
@@ -1656,6 +1765,7 @@ export async function streamOllamaReply(params: StreamLlmReplyParams): Promise<s
   let buffer = ''
   let rawText = ''
   let lastEmitted = ''
+  let lastFinishReason: string | null = null
   let streamDone = false
 
   const handleAbort = () => {
@@ -1677,6 +1787,10 @@ export async function streamOllamaReply(params: StreamLlmReplyParams): Promise<s
 
     try {
       const parsed: unknown = JSON.parse(dataStr)
+      const finishReason = extractFinishReasonFromChunk(parsed)
+      if (finishReason) {
+        lastFinishReason = finishReason
+      }
       const delta = extractDeltaContentFromChunk(parsed)
       if (delta) {
         rawText += delta
@@ -1720,7 +1834,7 @@ export async function streamOllamaReply(params: StreamLlmReplyParams): Promise<s
       throw createAbortError()
     }
 
-    const finalText = stripThinkTags(rawText).trim()
+    const finalText = appendLengthLimitNotice(stripThinkTags(rawText).trim(), lastFinishReason)
     if (finalText !== lastEmitted) {
       params.onToken(finalText)
     }

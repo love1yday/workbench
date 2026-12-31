@@ -50,7 +50,9 @@ const MAX_PROMPT_CONTEXT_CHARS = 2800
 const MAX_CITATIONS = 8
 const MAX_TEXT_ATTACHMENT_BYTES = 200 * 1024
 const MAX_READ_TEXT_FILES = 3
-const MAX_FILE_EXCERPT_CHARS = 800
+const MAX_FILE_EXCERPT_CHARS = 600
+const MAX_STRUCTURED_FILE_EXCERPT_CHARS = 500
+const MAX_GENERIC_JSON_EXCERPT_CHARS = 450
 
 const PRIORITY_RANK: Record<Priority, number> = {
   high: 0,
@@ -1412,16 +1414,399 @@ function extractMatchedExcerpt(text: string, keywords: string[], maxChars: numbe
   return result
 }
 
+const OPENAPI_HTTP_METHODS = [
+  'get',
+  'post',
+  'put',
+  'delete',
+  'patch',
+  'head',
+  'options',
+] as const
+
+interface OpenApiEndpointEntry {
+  method: string
+  path: string
+  summary: string
+  searchText: string
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isJsonAttachment(att: AttachmentItem): boolean {
+  return /\.json$/i.test(att.name) || att.mimeType.toLowerCase().includes('json')
+}
+
+function isStructuredTextAttachment(att: AttachmentItem): boolean {
+  return isJsonAttachment(att) || /\.(yaml|yml|csv|log)$/i.test(att.name)
+}
+
 function isCandidateTextAttachment(att: AttachmentItem): boolean {
   if (att.kind !== 'file') return false
   if (!Number.isFinite(att.size) || att.size <= 0 || att.size > MAX_TEXT_ATTACHMENT_BYTES) {
     return false
   }
+  const lowerMime = att.mimeType.toLowerCase()
   return (
     att.category === 'text' ||
     /\.(md|markdown|txt|csv|json|log|yaml|yml)$/i.test(att.name) ||
-    att.mimeType.toLowerCase().startsWith('text/')
+    lowerMime.startsWith('text/') ||
+    lowerMime.includes('json')
   )
+}
+
+function summarizeOpenApiSpec(
+  doc: Record<string, unknown>,
+  keywords: string[],
+  maxChars: number,
+): string | null {
+  const openapiVer = typeof doc.openapi === 'string' ? doc.openapi.trim() : ''
+  const swaggerVer = typeof doc.swagger === 'string' ? doc.swagger.trim() : ''
+  if (!openapiVer && !swaggerVer) return null
+  if (!isJsonRecord(doc.paths)) return null
+
+  const specLabel = openapiVer ? `OpenAPI ${openapiVer}` : `Swagger ${swaggerVer}`
+  const info = isJsonRecord(doc.info) ? doc.info : null
+  const rawTitle = info && typeof info.title === 'string' ? info.title.trim() : ''
+  const rawVersion = info && typeof info.version === 'string' ? info.version.trim() : ''
+  const title = rawTitle ? truncateOneLine(rawTitle, 48) : '未命名接口文档'
+  const versionText = rawVersion
+    ? /^\d/.test(rawVersion)
+      ? `v${rawVersion}`
+      : rawVersion
+    : ''
+  const versionSuffix = versionText ? `（${truncateOneLine(versionText, 24)}）` : ''
+
+  const endpoints: OpenApiEndpointEntry[] = []
+  for (const [pathKey, pathItem] of Object.entries(doc.paths)) {
+    if (!isJsonRecord(pathItem)) continue
+    for (const method of OPENAPI_HTTP_METHODS) {
+      const op = pathItem[method]
+      if (!isJsonRecord(op)) continue
+      const rawSummary =
+        typeof op.summary === 'string' && op.summary.trim()
+          ? op.summary.trim()
+          : typeof op.operationId === 'string' && op.operationId.trim()
+            ? op.operationId.trim()
+            : typeof op.description === 'string' && op.description.trim()
+              ? op.description.trim()
+              : ''
+      const tags = Array.isArray(op.tags)
+        ? op.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).join(' ')
+        : ''
+      const upperMethod = method.toUpperCase()
+      endpoints.push({
+        method: upperMethod,
+        path: pathKey,
+        summary: rawSummary ? truncateOneLine(rawSummary, 44) : '',
+        searchText: `${upperMethod} ${pathKey} ${rawSummary} ${tags}`,
+      })
+    }
+  }
+
+  const orderedEndpoints =
+    keywords.length > 0
+      ? [...endpoints].sort(
+          (a, b) => scoreTextMatch(b.searchText, keywords) - scoreTextMatch(a.searchText, keywords),
+        )
+      : endpoints
+
+  const header = `接口文档摘要（${specLabel}）：${title}${versionSuffix}，共 ${endpoints.length} 个接口`
+  if (orderedEndpoints.length === 0) {
+    const desc =
+      info && typeof info.description === 'string' && info.description.trim()
+        ? `\n说明：${truncateOneLine(info.description, 120)}`
+        : ''
+    return truncateText(`${header}${desc}`, maxChars)
+  }
+
+  const lines: string[] = [`${header}：`]
+  let usedLen = lines[0].length
+  const moreFooterReserve = 18
+  let listedCount = 0
+
+  for (const ep of orderedEndpoints) {
+    const line = ep.summary
+      ? `- ${ep.method} ${ep.path} — ${ep.summary}`
+      : `- ${ep.method} ${ep.path}`
+    const remainingCount = orderedEndpoints.length - (listedCount + 1)
+    const needed = 1 + line.length + (remainingCount > 0 ? moreFooterReserve : 0)
+    if (usedLen + needed > maxChars) {
+      if (listedCount === 0) {
+        const room = Math.max(
+          24,
+          maxChars - usedLen - 1 - (remainingCount > 0 ? moreFooterReserve : 0),
+        )
+        const clipped = truncateOneLine(line, room)
+        lines.push(clipped)
+        usedLen += 1 + clipped.length
+        listedCount++
+      }
+      break
+    }
+    lines.push(line)
+    usedLen += 1 + line.length
+    listedCount++
+  }
+
+  if (listedCount < orderedEndpoints.length) {
+    const footer = `…其余 ${orderedEndpoints.length - listedCount} 个接口已省略`
+    if (usedLen + 1 + footer.length <= maxChars) {
+      lines.push(footer)
+    } else {
+      lines.push('…')
+    }
+  }
+
+  return truncateText(lines.join('\n'), maxChars)
+}
+
+function collectShallowJsonText(value: unknown, out: string[], limit = 30): void {
+  if (out.length >= limit || value === null || value === undefined) return
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed) out.push(trimmed.slice(0, 60))
+    return
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    out.push(String(value))
+    return
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length && out.length < limit; i++) {
+      collectShallowJsonText(value[i], out, limit)
+    }
+    return
+  }
+  if (isJsonRecord(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (out.length >= limit) break
+      out.push(k)
+      collectShallowJsonText(v, out, limit)
+    }
+  }
+}
+
+function describeJsonValueBrief(value: unknown): string {
+  if (value === null) return 'null'
+  if (typeof value === 'boolean' || typeof value === 'number') return String(value)
+  if (typeof value === 'string') {
+    const clean = value.trim()
+    return clean ? truncateOneLine(clean, 48) : '空字符串'
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '空数组'
+    const primitives = value
+      .slice(0, 4)
+      .filter(
+        (v): v is string | number | boolean =>
+          typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean',
+      )
+      .map((v) => truncateOneLine(String(v), 20))
+      .filter(Boolean)
+    if (primitives.length > 0 && primitives.length === Math.min(value.length, 4)) {
+      const more = value.length > primitives.length ? ' 等' : ''
+      return `数组（${value.length} 项：${primitives.join('、')}${more}）`
+    }
+    const firstObj = value.find(isJsonRecord)
+    if (firstObj) {
+      const sampleKeys = Object.keys(firstObj).slice(0, 4)
+      const keysHint = sampleKeys.length > 0 ? `，含字段 ${sampleKeys.join('、')}` : ''
+      return `数组（${value.length} 项对象${keysHint}）`
+    }
+    return `数组（${value.length} 项）`
+  }
+  if (isJsonRecord(value)) {
+    const subKeys = Object.keys(value)
+    if (subKeys.length === 0) return '空对象'
+    const preview = subKeys.slice(0, 5).join('、')
+    const more = subKeys.length > 5 ? ' 等' : ''
+    return `对象（${subKeys.length} 个字段：${preview}${more}）`
+  }
+  return ''
+}
+
+function formatJsonArrayItemSummary(item: unknown): string {
+  if (isJsonRecord(item)) {
+    const pairs: string[] = []
+    for (const [k, v] of Object.entries(item)) {
+      if (pairs.length >= 3) break
+      if (typeof v === 'string' && v.trim()) {
+        pairs.push(`${k}=${truncateOneLine(v, 24)}`)
+      } else if (typeof v === 'number' || typeof v === 'boolean') {
+        pairs.push(`${k}=${String(v)}`)
+      }
+    }
+    if (pairs.length > 0) return pairs.join('，')
+    const keys = Object.keys(item).slice(0, 4)
+    return keys.length > 0 ? `对象（字段：${keys.join('、')}）` : '空对象'
+  }
+  return describeJsonValueBrief(item)
+}
+
+function summarizeGenericJson(parsed: unknown, keywords: string[], maxChars: number): string {
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      return 'JSON 数组摘要：共 0 项。'
+    }
+
+    const sampleKeysSet = new Set<string>()
+    let hasObjectItem = false
+    for (let i = 0; i < Math.min(parsed.length, 5); i++) {
+      const el = parsed[i]
+      if (isJsonRecord(el)) {
+        hasObjectItem = true
+        for (const k of Object.keys(el)) {
+          if (sampleKeysSet.size >= 6) break
+          sampleKeysSet.add(k)
+        }
+      }
+    }
+
+    if (!hasObjectItem) {
+      const previewItems = parsed
+        .slice(0, 12)
+        .map((item) => describeJsonValueBrief(item))
+        .filter(Boolean)
+      const more = parsed.length > previewItems.length ? ' 等' : ''
+      return truncateText(
+        `JSON 数组摘要：共 ${parsed.length} 项，示例：${previewItems.join('、')}${more}`,
+        maxChars,
+      )
+    }
+
+    const fieldList = [...sampleKeysSet]
+    const fieldHint = fieldList.length > 0 ? `（字段：${fieldList.join('、')}）` : ''
+    const header = `JSON 数组摘要：共 ${parsed.length} 项${fieldHint}：`
+
+    const scanCap = Math.min(parsed.length, 200)
+    const entries = parsed.slice(0, scanCap).map((item) => {
+      const summary = formatJsonArrayItemSummary(item)
+      let score = 0
+      if (keywords.length > 0) {
+        const tokens: string[] = [summary]
+        collectShallowJsonText(item, tokens, 20)
+        score = scoreTextMatch(tokens.join(' '), keywords)
+      }
+      return { summary, score }
+    })
+    const ordered =
+      keywords.length > 0 ? [...entries].sort((a, b) => b.score - a.score) : entries
+
+    const lines: string[] = [header]
+    let usedLen = header.length
+    const moreFooterReserve = 16
+    let listedCount = 0
+
+    for (const entry of ordered) {
+      const line = `- ${entry.summary}`
+      const remaining = parsed.length - (listedCount + 1)
+      const needed = 1 + line.length + (remaining > 0 ? moreFooterReserve : 0)
+      if (usedLen + needed > maxChars) {
+        if (listedCount === 0) {
+          const room = Math.max(20, maxChars - usedLen - 1 - (remaining > 0 ? moreFooterReserve : 0))
+          const clipped = truncateOneLine(line, room)
+          lines.push(clipped)
+          usedLen += 1 + clipped.length
+          listedCount++
+        }
+        break
+      }
+      lines.push(line)
+      usedLen += 1 + line.length
+      listedCount++
+    }
+
+    if (listedCount < parsed.length) {
+      const footer = `…其余 ${parsed.length - listedCount} 项已省略`
+      if (usedLen + 1 + footer.length <= maxChars) {
+        lines.push(footer)
+      } else {
+        lines.push('…')
+      }
+    }
+
+    return truncateText(lines.join('\n'), maxChars)
+  }
+
+  if (isJsonRecord(parsed)) {
+    const keys = Object.keys(parsed)
+    if (keys.length === 0) {
+      return 'JSON 对象摘要：空对象（0 个字段）。'
+    }
+
+    const entries = keys.map((key) => {
+      const val = parsed[key]
+      const brief = describeJsonValueBrief(val)
+      let score = 0
+      if (keywords.length > 0) {
+        const tokens: string[] = [key, brief]
+        collectShallowJsonText(val, tokens, 30)
+        score = scoreTextMatch(tokens.join(' '), keywords)
+      }
+      return { key, brief, score }
+    })
+    const ordered =
+      keywords.length > 0 ? [...entries].sort((a, b) => b.score - a.score) : entries
+
+    const header = `JSON 结构摘要（共 ${keys.length} 个顶层字段）：`
+    const lines: string[] = [header]
+    let usedLen = header.length
+    const moreFooterReserve = 18
+    let listedCount = 0
+
+    for (const entry of ordered) {
+      const line = `- ${entry.key}：${entry.brief}`
+      const remaining = keys.length - (listedCount + 1)
+      const needed = 1 + line.length + (remaining > 0 ? moreFooterReserve : 0)
+      if (usedLen + needed > maxChars) {
+        if (listedCount === 0) {
+          const room = Math.max(20, maxChars - usedLen - 1 - (remaining > 0 ? moreFooterReserve : 0))
+          const clipped = truncateOneLine(line, room)
+          lines.push(clipped)
+          usedLen += 1 + clipped.length
+          listedCount++
+        }
+        break
+      }
+      lines.push(line)
+      usedLen += 1 + line.length
+      listedCount++
+    }
+
+    if (listedCount < keys.length) {
+      const footer = `…其余 ${keys.length - listedCount} 个字段已省略`
+      if (usedLen + 1 + footer.length <= maxChars) {
+        lines.push(footer)
+      } else {
+        lines.push('…')
+      }
+    }
+
+    return truncateText(lines.join('\n'), maxChars)
+  }
+
+  return truncateText(`JSON 摘要：${describeJsonValueBrief(parsed)}`, maxChars)
+}
+
+export function summarizeJsonAttachmentContent(
+  rawText: string,
+  keywords: string[] = [],
+  openApiMaxChars = MAX_STRUCTURED_FILE_EXCERPT_CHARS,
+  genericMaxChars = MAX_GENERIC_JSON_EXCERPT_CHARS,
+): string | null {
+  try {
+    const parsed: unknown = JSON.parse(rawText)
+    if (isJsonRecord(parsed)) {
+      const openApiSummary = summarizeOpenApiSpec(parsed, keywords, openApiMaxChars)
+      if (openApiSummary) return openApiSummary
+    }
+    return summarizeGenericJson(parsed, keywords, genericMaxChars)
+  } catch {
+    return null
+  }
 }
 
 async function readLocalTextAttachment(att: AttachmentItem): Promise<string | null> {
@@ -1461,10 +1846,38 @@ async function loadRelevantTextAttachments(
     const contentScore = keywords.length > 0 ? scoreTextMatch(content, keywords) : 0
     // If every keyword already matches the filename itself, user is asking about this whole document
     const bodyOnlyKeywords = keywords.filter((kw) => scoreTextMatch(att.name, [kw]) === 0)
-    const excerpt =
-      keywords.length === 0 || bodyOnlyKeywords.length === 0
-        ? truncateText(content, MAX_FILE_EXCERPT_CHARS)
-        : extractMatchedExcerpt(content, bodyOnlyKeywords, MAX_FILE_EXCERPT_CHARS)
+
+    let excerpt: string
+    if (isJsonAttachment(att)) {
+      const jsonSummary = summarizeJsonAttachmentContent(
+        content,
+        bodyOnlyKeywords,
+        MAX_STRUCTURED_FILE_EXCERPT_CHARS,
+        MAX_GENERIC_JSON_EXCERPT_CHARS,
+      )
+      if (jsonSummary) {
+        excerpt = jsonSummary
+      } else {
+        const compacted = content
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .join(' ')
+        excerpt =
+          keywords.length === 0 || bodyOnlyKeywords.length === 0
+            ? truncateText(compacted, MAX_GENERIC_JSON_EXCERPT_CHARS)
+            : extractMatchedExcerpt(content, bodyOnlyKeywords, MAX_GENERIC_JSON_EXCERPT_CHARS)
+      }
+    } else {
+      const maxExcerptChars = isStructuredTextAttachment(att)
+        ? MAX_STRUCTURED_FILE_EXCERPT_CHARS
+        : MAX_FILE_EXCERPT_CHARS
+      excerpt =
+        keywords.length === 0 || bodyOnlyKeywords.length === 0
+          ? truncateText(content, maxExcerptChars)
+          : extractMatchedExcerpt(content, bodyOnlyKeywords, maxExcerptChars)
+    }
+
     results.push({
       attachment: att,
       content,

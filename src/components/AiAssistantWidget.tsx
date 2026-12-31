@@ -16,12 +16,16 @@ import {
   Copy,
   Cpu,
   Download,
+  GripHorizontal,
   HardDrive,
   Inbox,
   Loader2,
+  Maximize2,
+  Minimize2,
   Paperclip,
   Power,
   RefreshCw,
+  RotateCcw,
   Send,
   Server,
   Settings2,
@@ -155,6 +159,277 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se'
+
+interface WindowRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+interface WindowGeometryState {
+  rect: WindowRect
+  isCustom: boolean
+  isMaximized: boolean
+  preMaximizeRect: WindowRect | null
+}
+
+interface ViewportSnapshot {
+  width: number
+  height: number
+  isDesktop: boolean
+}
+
+interface ActiveWindowInteraction {
+  kind: 'drag' | 'resize'
+  direction?: ResizeDirection
+  pointerId: number
+  startClientX: number
+  startClientY: number
+  startRect: WindowRect
+  lastRect: WindowRect
+  moved: boolean
+  captureEl: HTMLElement
+  prevBodyCursor: string
+  prevBodyUserSelect: string
+  cleanupListeners: () => void
+}
+
+interface ResizeHandleSpec {
+  dir: ResizeDirection
+  className: string
+  cornerGrip?: 'nw' | 'se'
+}
+
+const WINDOW_STORAGE_KEY = 'workbench_assistant_window_v1'
+const DESKTOP_BREAKPOINT = 768
+const DEFAULT_WINDOW_W = 400
+const DEFAULT_WINDOW_H = 560
+const DEFAULT_WINDOW_MARGIN = 24
+const VIEWPORT_PADDING = 8
+const MIN_WINDOW_W = 340
+const MIN_WINDOW_H = 420
+const MAX_WINDOW_W_CAP = 920
+const MAX_WINDOW_H_CAP = 880
+const INTERACTIVE_ELEMENT_SELECTOR = 'button, input, select, textarea, a'
+
+const RESIZE_CURSORS: Record<ResizeDirection, string> = {
+  n: 'ns-resize',
+  s: 'ns-resize',
+  e: 'ew-resize',
+  w: 'ew-resize',
+  nw: 'nwse-resize',
+  se: 'nwse-resize',
+  ne: 'nesw-resize',
+  sw: 'nesw-resize',
+}
+
+const RESIZE_HANDLES: ReadonlyArray<ResizeHandleSpec> = [
+  {
+    dir: 'n',
+    className:
+      'absolute -top-[3px] right-[12px] left-[12px] z-20 h-[6px] cursor-ns-resize touch-none',
+  },
+  {
+    dir: 's',
+    className:
+      'absolute right-[12px] -bottom-[3px] left-[12px] z-20 h-[6px] cursor-ns-resize touch-none',
+  },
+  {
+    dir: 'e',
+    className:
+      'absolute top-[12px] -right-[3px] bottom-[12px] z-20 w-[6px] cursor-ew-resize touch-none',
+  },
+  {
+    dir: 'w',
+    className:
+      'absolute top-[12px] bottom-[12px] -left-[3px] z-20 w-[6px] cursor-ew-resize touch-none',
+  },
+  {
+    dir: 'nw',
+    className:
+      'group/corner absolute -top-[2px] -left-[2px] z-30 h-[14px] w-[14px] cursor-nwse-resize touch-none',
+    cornerGrip: 'nw',
+  },
+  {
+    dir: 'ne',
+    className:
+      'absolute -top-[2px] -right-[2px] z-30 h-[14px] w-[14px] cursor-nesw-resize touch-none',
+  },
+  {
+    dir: 'sw',
+    className:
+      'absolute -bottom-[2px] -left-[2px] z-30 h-[14px] w-[14px] cursor-nesw-resize touch-none',
+  },
+  {
+    dir: 'se',
+    className:
+      'group/corner absolute -right-[2px] -bottom-[2px] z-30 h-[14px] w-[14px] cursor-nwse-resize touch-none',
+    cornerGrip: 'se',
+  },
+]
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max)
+}
+
+function getViewportSnapshot(): ViewportSnapshot {
+  if (typeof window === 'undefined') {
+    return { width: 1280, height: 800, isDesktop: true }
+  }
+  const width = document.documentElement?.clientWidth || window.innerWidth
+  const height = document.documentElement?.clientHeight || window.innerHeight
+  const isDesktop =
+    typeof window.matchMedia === 'function'
+      ? window.matchMedia(`(min-width: ${DESKTOP_BREAKPOINT}px)`).matches
+      : window.innerWidth >= DESKTOP_BREAKPOINT
+  return { width, height, isDesktop }
+}
+
+function getWindowBounds(vw: number, vh: number) {
+  const maxW = Math.max(200, Math.min(MAX_WINDOW_W_CAP, vw - 24))
+  const maxH = Math.max(200, Math.min(MAX_WINDOW_H_CAP, vh - 24))
+  const minW = Math.min(MIN_WINDOW_W, maxW)
+  const minH = Math.min(MIN_WINDOW_H, maxH)
+  return { minW, minH, maxW, maxH }
+}
+
+function clampWindowRect(rect: WindowRect, vw: number, vh: number): WindowRect {
+  const { minW, minH, maxW, maxH } = getWindowBounds(vw, vh)
+  const width = Math.round(clamp(rect.width, minW, maxW))
+  const height = Math.round(clamp(rect.height, minH, maxH))
+  const maxX = Math.max(VIEWPORT_PADDING, vw - width - VIEWPORT_PADDING)
+  const maxY = Math.max(VIEWPORT_PADDING, vh - height - VIEWPORT_PADDING)
+  const x = Math.round(clamp(rect.x, VIEWPORT_PADDING, maxX))
+  const y = Math.round(clamp(rect.y, VIEWPORT_PADDING, maxY))
+  return { x, y, width, height }
+}
+
+function getDefaultWindowRect(vw: number, vh: number): WindowRect {
+  const { minW, minH, maxW, maxH } = getWindowBounds(vw, vh)
+  const width = Math.round(clamp(DEFAULT_WINDOW_W, minW, maxW))
+  const height = Math.round(clamp(DEFAULT_WINDOW_H, minH, maxH))
+  const x = Math.round(Math.max(12, vw - width - DEFAULT_WINDOW_MARGIN))
+  const y = Math.round(Math.max(12, vh - height - DEFAULT_WINDOW_MARGIN))
+  return clampWindowRect({ x, y, width, height }, vw, vh)
+}
+
+function getMaximizedWindowRect(vw: number, vh: number): WindowRect {
+  const { minW, minH, maxW, maxH } = getWindowBounds(vw, vh)
+  const width = Math.round(clamp(Math.min(720, vw - 48), minW, maxW))
+  const height = Math.round(clamp(Math.min(760, vh - 48), minH, maxH))
+  const x = Math.round((vw - width) / 2)
+  const y = Math.round((vh - height) / 2)
+  return clampWindowRect({ x, y, width, height }, vw, vh)
+}
+
+function computeDraggedRect(
+  startRect: WindowRect,
+  dx: number,
+  dy: number,
+  vw: number,
+  vh: number,
+): WindowRect {
+  const maxX = Math.max(VIEWPORT_PADDING, vw - startRect.width - VIEWPORT_PADDING)
+  const maxY = Math.max(VIEWPORT_PADDING, vh - startRect.height - VIEWPORT_PADDING)
+  return {
+    x: Math.round(clamp(startRect.x + dx, VIEWPORT_PADDING, maxX)),
+    y: Math.round(clamp(startRect.y + dy, VIEWPORT_PADDING, maxY)),
+    width: startRect.width,
+    height: startRect.height,
+  }
+}
+
+function computeResizedRect(
+  startRect: WindowRect,
+  direction: ResizeDirection,
+  dx: number,
+  dy: number,
+  vw: number,
+  vh: number,
+): WindowRect {
+  const { minW, minH, maxW, maxH } = getWindowBounds(vw, vh)
+  const startRight = startRect.x + startRect.width
+  const startBottom = startRect.y + startRect.height
+
+  let nextX = startRect.x
+  let nextY = startRect.y
+  let nextWidth = startRect.width
+  let nextHeight = startRect.height
+
+  if (direction.includes('e')) {
+    const upperW = Math.max(minW, Math.min(maxW, vw - VIEWPORT_PADDING - startRect.x))
+    nextWidth = Math.round(clamp(startRect.width + dx, minW, upperW))
+  } else if (direction.includes('w')) {
+    const upperW = Math.max(minW, Math.min(maxW, startRight - VIEWPORT_PADDING))
+    nextWidth = Math.round(clamp(startRect.width - dx, minW, upperW))
+    nextX = startRight - nextWidth
+  }
+
+  if (direction.includes('s')) {
+    const upperH = Math.max(minH, Math.min(maxH, vh - VIEWPORT_PADDING - startRect.y))
+    nextHeight = Math.round(clamp(startRect.height + dy, minH, upperH))
+  } else if (direction.includes('n')) {
+    const upperH = Math.max(minH, Math.min(maxH, startBottom - VIEWPORT_PADDING))
+    nextHeight = Math.round(clamp(startRect.height - dy, minH, upperH))
+    nextY = startBottom - nextHeight
+  }
+
+  return clampWindowRect(
+    { x: nextX, y: nextY, width: nextWidth, height: nextHeight },
+    vw,
+    vh,
+  )
+}
+
+function loadSavedWindowRect(): WindowRect | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(WINDOW_STORAGE_KEY)
+    if (!raw) return null
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    const obj = parsed as Record<string, unknown>
+    const { x, y, width, height } = obj
+    if (
+      typeof x !== 'number' ||
+      typeof y !== 'number' ||
+      typeof width !== 'number' ||
+      typeof height !== 'number' ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      return null
+    }
+    return { x, y, width, height }
+  } catch {
+    return null
+  }
+}
+
+function saveWindowRect(rect: WindowRect): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(WINDOW_STORAGE_KEY, JSON.stringify(rect))
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+function clearSavedWindowRect(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.removeItem(WINDOW_STORAGE_KEY)
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
   open,
   onOpenChange,
@@ -200,12 +475,270 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
   const [streamingState, setStreamingState] = useState<StreamingTurnState | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
+  // Desktop floating window geometry (drag + 8-direction resize + maximize/restore)
+  const [viewport, setViewport] = useState<ViewportSnapshot>(() => getViewportSnapshot())
+  const [windowGeom, setWindowGeom] = useState<WindowGeometryState>(() => {
+    const vp = getViewportSnapshot()
+    const saved = loadSavedWindowRect()
+    if (saved) {
+      return {
+        rect: vp.isDesktop ? clampWindowRect(saved, vp.width, vp.height) : saved,
+        isCustom: true,
+        isMaximized: false,
+        preMaximizeRect: null,
+      }
+    }
+    return {
+      rect: getDefaultWindowRect(vp.width, vp.height),
+      isCustom: false,
+      isMaximized: false,
+      preMaximizeRect: null,
+    }
+  })
+  const [interactionKind, setInteractionKind] = useState<'drag' | 'resize' | null>(null)
+
   const isBusyRef = useRef(false)
   const isMountedRef = useRef(true)
   const abortControllerRef = useRef<AbortController | null>(null)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const copyTimerRef = useRef<number | null>(null)
+  const interactionRef = useRef<ActiveWindowInteraction | null>(null)
+
+  const isDesktop = viewport.isDesktop
+  const isWindowInteracting = open && isDesktop && interactionKind !== null
+
+  const defaultWindowRect = useMemo(
+    () => getDefaultWindowRect(viewport.width, viewport.height),
+    [viewport.height, viewport.width],
+  )
+
+  const desktopWindowRect = useMemo(
+    () => clampWindowRect(windowGeom.rect, viewport.width, viewport.height),
+    [viewport.height, viewport.width, windowGeom.rect],
+  )
+
+  const isWindowModified = useMemo(() => {
+    if (windowGeom.isMaximized) return false
+    return (
+      Math.abs(desktopWindowRect.x - defaultWindowRect.x) > 2 ||
+      Math.abs(desktopWindowRect.y - defaultWindowRect.y) > 2 ||
+      Math.abs(desktopWindowRect.width - defaultWindowRect.width) > 2 ||
+      Math.abs(desktopWindowRect.height - defaultWindowRect.height) > 2
+    )
+  }, [defaultWindowRect, desktopWindowRect, windowGeom.isMaximized])
+
+  const cleanupInteractionDom = useCallback((commit: boolean) => {
+    const active = interactionRef.current
+    if (!active) return
+    interactionRef.current = null
+    active.cleanupListeners()
+    try {
+      if (active.captureEl.hasPointerCapture(active.pointerId)) {
+        active.captureEl.releasePointerCapture(active.pointerId)
+      }
+    } catch {
+      // Ignore capture release errors on detached elements or synthetic pointers
+    }
+    if (typeof document !== 'undefined') {
+      document.body.style.cursor = active.prevBodyCursor
+      document.body.style.userSelect = active.prevBodyUserSelect
+    }
+    if (commit && active.moved) {
+      saveWindowRect(active.lastRect)
+    }
+  }, [])
+
+  const finishInteraction = useCallback(
+    (commit: boolean) => {
+      cleanupInteractionDom(commit)
+      if (isMountedRef.current) {
+        setInteractionKind(null)
+      }
+    },
+    [cleanupInteractionDom],
+  )
+
+  const beginWindowInteraction = useCallback(
+    (
+      e: React.PointerEvent<HTMLElement>,
+      kind: 'drag' | 'resize',
+      direction?: ResizeDirection,
+    ) => {
+      if (!isDesktop || e.button !== 0 || interactionRef.current !== null) return
+      if (kind === 'drag') {
+        const target = e.target as HTMLElement | null
+        if (target?.closest(INTERACTIVE_ELEMENT_SELECTOR)) return
+      } else {
+        e.stopPropagation()
+      }
+
+      e.preventDefault()
+
+      const vp = getViewportSnapshot()
+      const startRect = clampWindowRect(windowGeom.rect, vp.width, vp.height)
+      const captureEl = e.currentTarget
+      const pointerId = e.pointerId
+
+      try {
+        captureEl.setPointerCapture(pointerId)
+      } catch {
+        // Ignore when synthetic events have no active pointer to capture
+      }
+
+      const prevBodyCursor = typeof document !== 'undefined' ? document.body.style.cursor : ''
+      const prevBodyUserSelect =
+        typeof document !== 'undefined' ? document.body.style.userSelect : ''
+
+      if (typeof document !== 'undefined') {
+        document.body.style.cursor =
+          kind === 'resize' && direction ? RESIZE_CURSORS[direction] : 'grabbing'
+        document.body.style.userSelect = 'none'
+      }
+
+      const handlePointerMove = (ev: PointerEvent) => {
+        const active = interactionRef.current
+        if (!active || ev.pointerId !== active.pointerId) return
+
+        const dx = ev.clientX - active.startClientX
+        const dy = ev.clientY - active.startClientY
+
+        if (active.kind === 'drag') {
+          if (!active.moved && Math.abs(dx) < 2 && Math.abs(dy) < 2) return
+        } else if (!active.moved && dx === 0 && dy === 0) {
+          return
+        }
+
+        active.moved = true
+        const liveVp = getViewportSnapshot()
+        const nextRect =
+          active.kind === 'resize' && active.direction
+            ? computeResizedRect(active.startRect, active.direction, dx, dy, liveVp.width, liveVp.height)
+            : computeDraggedRect(active.startRect, dx, dy, liveVp.width, liveVp.height)
+
+        active.lastRect = nextRect
+        setWindowGeom((prev) => {
+          if (
+            prev.rect.x === nextRect.x &&
+            prev.rect.y === nextRect.y &&
+            prev.rect.width === nextRect.width &&
+            prev.rect.height === nextRect.height &&
+            prev.isCustom &&
+            !prev.isMaximized
+          ) {
+            return prev
+          }
+          return {
+            rect: nextRect,
+            isCustom: true,
+            isMaximized: false,
+            preMaximizeRect: null,
+          }
+        })
+      }
+
+      const handlePointerUp = (ev: PointerEvent) => {
+        const active = interactionRef.current
+        if (!active || ev.pointerId !== active.pointerId) return
+        finishInteraction(true)
+      }
+
+      const handlePointerCancel = (ev: PointerEvent) => {
+        const active = interactionRef.current
+        if (!active || ev.pointerId !== active.pointerId) return
+        finishInteraction(true)
+      }
+
+      const handleLostCapture = () => {
+        finishInteraction(true)
+      }
+
+      const cleanupListeners = () => {
+        window.removeEventListener('pointermove', handlePointerMove)
+        window.removeEventListener('pointerup', handlePointerUp)
+        window.removeEventListener('pointercancel', handlePointerCancel)
+        captureEl.removeEventListener('lostpointercapture', handleLostCapture)
+      }
+
+      interactionRef.current = {
+        kind,
+        direction,
+        pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startRect,
+        lastRect: startRect,
+        moved: false,
+        captureEl,
+        prevBodyCursor,
+        prevBodyUserSelect,
+        cleanupListeners,
+      }
+
+      window.addEventListener('pointermove', handlePointerMove)
+      window.addEventListener('pointerup', handlePointerUp)
+      window.addEventListener('pointercancel', handlePointerCancel)
+      captureEl.addEventListener('lostpointercapture', handleLostCapture)
+      setInteractionKind(kind)
+    },
+    [finishInteraction, isDesktop, windowGeom.rect],
+  )
+
+  const handleHeaderPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      beginWindowInteraction(e, 'drag')
+    },
+    [beginWindowInteraction],
+  )
+
+  const handleResetWindow = useCallback(() => {
+    if (!isDesktop) return
+    finishInteraction(false)
+    const vp = getViewportSnapshot()
+    clearSavedWindowRect()
+    setWindowGeom({
+      rect: getDefaultWindowRect(vp.width, vp.height),
+      isCustom: false,
+      isMaximized: false,
+      preMaximizeRect: null,
+    })
+  }, [finishInteraction, isDesktop])
+
+  const handleHeaderDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!isDesktop) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest(INTERACTIVE_ELEMENT_SELECTOR)) return
+      handleResetWindow()
+    },
+    [handleResetWindow, isDesktop],
+  )
+
+  const handleToggleMaximize = useCallback(() => {
+    if (!isDesktop) return
+    finishInteraction(false)
+    const vp = getViewportSnapshot()
+    setWindowGeom((prev) => {
+      if (prev.isMaximized) {
+        const restored = prev.isCustom
+          ? clampWindowRect(prev.preMaximizeRect ?? prev.rect, vp.width, vp.height)
+          : getDefaultWindowRect(vp.width, vp.height)
+        return {
+          rect: restored,
+          isCustom: prev.isCustom,
+          isMaximized: false,
+          preMaximizeRect: null,
+        }
+      }
+      const currentClamped = clampWindowRect(prev.rect, vp.width, vp.height)
+      return {
+        rect: getMaximizedWindowRect(vp.width, vp.height),
+        isCustom: prev.isCustom,
+        isMaximized: true,
+        preMaximizeRect: currentClamped,
+      }
+    })
+  }, [finishInteraction, isDesktop])
 
   const persistedMessages = useMemo(
     () => data.assistantMessages ?? [],
@@ -238,11 +771,76 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
     [],
   )
 
+  // Keep desktop window clamped inside viewport across monitor / window resizes
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const mediaQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia(`(min-width: ${DESKTOP_BREAKPOINT}px)`)
+        : null
+
+    const handleViewportChange = () => {
+      const nextVp = getViewportSnapshot()
+      setViewport((prev) =>
+        prev.width === nextVp.width &&
+        prev.height === nextVp.height &&
+        prev.isDesktop === nextVp.isDesktop
+          ? prev
+          : nextVp,
+      )
+      if (!nextVp.isDesktop) {
+        finishInteraction(false)
+        return
+      }
+      setWindowGeom((prev) => {
+        if (prev.isMaximized) {
+          return {
+            ...prev,
+            rect: getMaximizedWindowRect(nextVp.width, nextVp.height),
+            preMaximizeRect: prev.preMaximizeRect
+              ? clampWindowRect(prev.preMaximizeRect, nextVp.width, nextVp.height)
+              : null,
+          }
+        }
+        if (!prev.isCustom) {
+          return {
+            ...prev,
+            rect: getDefaultWindowRect(nextVp.width, nextVp.height),
+          }
+        }
+        return {
+          ...prev,
+          rect: clampWindowRect(prev.rect, nextVp.width, nextVp.height),
+        }
+      })
+    }
+
+    window.addEventListener('resize', handleViewportChange)
+    if (mediaQuery && typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleViewportChange)
+    }
+    return () => {
+      window.removeEventListener('resize', handleViewportChange)
+      if (mediaQuery && typeof mediaQuery.removeEventListener === 'function') {
+        mediaQuery.removeEventListener('change', handleViewportChange)
+      }
+    }
+  }, [finishInteraction])
+
+  // Clean up any active pointer capture/body cursor if dialog closes externally
+  useEffect(() => {
+    if (!open) return
+    return () => {
+      cleanupInteractionDom(false)
+    }
+  }, [cleanupInteractionDom, open])
+
   // Abort in-flight generation and clean timers on unmount
   useEffect(() => {
     isMountedRef.current = true
     return () => {
       isMountedRef.current = false
+      cleanupInteractionDom(false)
       abortControllerRef.current?.abort()
       abortControllerRef.current = null
       if (copyTimerRef.current !== null) {
@@ -250,7 +848,7 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
         copyTimerRef.current = null
       }
     }
-  }, [])
+  }, [cleanupInteractionDom])
 
   // Handle Escape cleanly when dialog is open and no higher-priority modal is open
   useEffect(() => {
@@ -263,11 +861,12 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
       )
       if (otherDialogOpen) return
       e.preventDefault()
+      finishInteraction(false)
       onOpenChange(false)
     }
     document.addEventListener('keydown', handleGlobalKeyDown)
     return () => document.removeEventListener('keydown', handleGlobalKeyDown)
-  }, [open, onOpenChange])
+  }, [finishInteraction, open, onOpenChange])
 
   // Lazy-detect WebGPU capability when user opens WebGPU settings
   useEffect(() => {
@@ -829,7 +1428,10 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
         <button
           id="btn-open-ai-assistant"
           type="button"
-          onClick={() => onOpenChange(true)}
+          onClick={() => {
+            setInteractionKind(null)
+            onOpenChange(true)
+          }}
           aria-label="打开工作台 AI 助手"
           title="工作台本地 AI 小助手"
           className="group relative flex h-12 w-12 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 text-[var(--text-primary)] shadow-lg backdrop-blur transition-all hover:-translate-y-0.5 hover:border-blue-500/45 hover:shadow-xl md:h-11 md:w-auto md:gap-2 md:px-3.5"
@@ -863,71 +1465,143 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
       ? getWebGpuModelOption(webgpuState.modelKey)
       : null
 
+  const desktopDialogStyle: React.CSSProperties | undefined = isDesktop
+    ? {
+        left: `${desktopWindowRect.x}px`,
+        top: `${desktopWindowRect.y}px`,
+        width: `${desktopWindowRect.width}px`,
+        height: `${desktopWindowRect.height}px`,
+      }
+    : undefined
+
   return (
     <div
       id="ai-assistant-dialog"
       role="dialog"
       aria-label="本地 AI 工作小助手"
-      className="fixed inset-x-3 top-16 bottom-[4.5rem] z-40 flex flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl md:inset-auto md:right-6 md:bottom-6 md:h-[560px] md:max-h-[calc(100vh-3rem)] md:w-[400px] md:max-w-[calc(100vw-3rem)]"
+      style={desktopDialogStyle}
+      className={`fixed z-40 flex flex-col rounded-2xl border bg-[var(--bg-surface)] shadow-2xl ${
+        isDesktop
+          ? isWindowInteracting
+            ? 'border-blue-500/50 ring-1 ring-blue-500/25 transition-none select-none'
+            : 'border-[var(--border-strong)] transition-[border-color,box-shadow] duration-150'
+          : 'inset-x-3 top-16 bottom-[4.5rem] overflow-hidden border-[var(--border-strong)]'
+      }`}
     >
-      {/* Header Bar */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
-            <Sparkles className="h-3.5 w-3.5" />
+      <div className="flex h-full min-h-0 w-full flex-col overflow-hidden rounded-[inherit]">
+        {/* Header Bar */}
+        <div
+          id="ai-assistant-header"
+          onPointerDown={isDesktop ? handleHeaderPointerDown : undefined}
+          onDoubleClick={isDesktop ? handleHeaderDoubleClick : undefined}
+          title={isDesktop ? '拖拽移动 · 双击还原默认位置' : undefined}
+          className={`flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 ${
+            isDesktop
+              ? `${interactionKind === 'drag' ? 'cursor-grabbing' : 'cursor-grab active:cursor-grabbing'} touch-none select-none`
+              : ''
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900">
+              <Sparkles className="h-3.5 w-3.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  AI 工作小助手
+                </span>
+                {isDesktop && (
+                  <GripHorizontal
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]/55"
+                  />
+                )}
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusInfo.dot}`} />
+                <span className="truncate tabular-nums">{statusInfo.text}</span>
+              </div>
+            </div>
           </div>
-          <div className="min-w-0">
-            <div className="truncate text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
-              AI 工作小助手
-            </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusInfo.dot}`} />
-              <span className="truncate tabular-nums">{statusInfo.text}</span>
-            </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {isDesktop && isWindowModified && (
+              <button
+                id="btn-assistant-reset"
+                type="button"
+                onClick={handleResetWindow}
+                aria-label="重置窗口位置与大小"
+                title="重置窗口位置与大小"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            {isDesktop && (
+              <button
+                id="btn-assistant-maximize"
+                type="button"
+                onClick={handleToggleMaximize}
+                aria-label={windowGeom.isMaximized ? '还原窗口大小' : '放大窗口'}
+                title={windowGeom.isMaximized ? '还原窗口大小' : '放大窗口'}
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+                  windowGeom.isMaximized
+                    ? 'bg-[var(--bg-subtle)] text-blue-600 dark:text-blue-400'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {windowGeom.isMaximized ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
+
+            <button
+              id="btn-assistant-settings"
+              type="button"
+              onClick={() => setSettingsOpen((prev) => !prev)}
+              aria-expanded={settingsOpen}
+              aria-label="切换引擎与模型设置"
+              title="引擎与模型设置"
+              className={`rounded-lg p-1.5 transition-colors ${
+                settingsOpen
+                  ? 'bg-[var(--bg-subtle)] text-blue-600 dark:text-blue-400'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Settings2 className="h-4 w-4" />
+            </button>
+
+            <button
+              id="btn-assistant-clear"
+              type="button"
+              disabled={persistedMessages.length === 0 || isSubmitting || Boolean(streamingState)}
+              onClick={onClearMessages}
+              aria-label="清空对话记录"
+              title="清空对话（支持 5 秒撤销）"
+              className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-600 disabled:opacity-35 dark:hover:text-rose-400"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+
+            <button
+              id="btn-assistant-close"
+              type="button"
+              onClick={() => {
+                finishInteraction(false)
+                onOpenChange(false)
+              }}
+              aria-label="收起 AI 小助手"
+              title="收起 (Esc)"
+              className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
         </div>
-
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            id="btn-assistant-settings"
-            type="button"
-            onClick={() => setSettingsOpen((prev) => !prev)}
-            aria-expanded={settingsOpen}
-            aria-label="切换引擎与模型设置"
-            title="引擎与模型设置"
-            className={`rounded-lg p-1.5 transition-colors ${
-              settingsOpen
-                ? 'bg-[var(--bg-subtle)] text-blue-600 dark:text-blue-400'
-                : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            <Settings2 className="h-4 w-4" />
-          </button>
-
-          <button
-            id="btn-assistant-clear"
-            type="button"
-            disabled={persistedMessages.length === 0 || isSubmitting || Boolean(streamingState)}
-            onClick={onClearMessages}
-            aria-label="清空对话记录"
-            title="清空对话（支持 5 秒撤销）"
-            className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-600 disabled:opacity-35 dark:hover:text-rose-400"
-          >
-            <Trash2 className="h-4 w-4" />
-          </button>
-
-          <button
-            id="btn-assistant-close"
-            type="button"
-            onClick={() => onOpenChange(false)}
-            aria-label="收起 AI 小助手"
-            title="收起 (Esc)"
-            className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      </div>
 
       {/* Collapsible Engine Settings Panel */}
       {settingsOpen && (
@@ -1691,6 +2365,50 @@ export const AiAssistantWidget: React.FC<AiAssistantWidgetProps> = ({
           <span>数据仅保留在你的设备与私有仓库</span>
         </div>
       </div>
+      </div>
+
+      {/* Desktop 8-Direction Resize Hit Zones */}
+      {isDesktop &&
+        RESIZE_HANDLES.map((handle) => (
+          <div
+            key={handle.dir}
+            aria-hidden="true"
+            data-resize-handle={handle.dir}
+            onPointerDown={(e) => beginWindowInteraction(e, 'resize', handle.dir)}
+            className={handle.className}
+          >
+            {handle.cornerGrip === 'nw' && (
+              <svg
+                viewBox="0 0 14 14"
+                aria-hidden="true"
+                className="pointer-events-none absolute top-[2px] left-[2px] h-[14px] w-[14px] text-[var(--text-muted)] opacity-35 transition-opacity group-hover/corner:text-blue-500 group-hover/corner:opacity-95"
+              >
+                <path
+                  d="M5 8L8 5M5.5 10L10 5.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                />
+              </svg>
+            )}
+            {handle.cornerGrip === 'se' && (
+              <svg
+                viewBox="0 0 14 14"
+                aria-hidden="true"
+                className="pointer-events-none absolute right-[2px] bottom-[2px] h-[14px] w-[14px] text-[var(--text-muted)] opacity-45 transition-opacity group-hover/corner:text-blue-500 group-hover/corner:opacity-95"
+              >
+                <path
+                  d="M4 8.5L8.5 4M6 9L9 6"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                />
+              </svg>
+            )}
+          </div>
+        ))}
     </div>
   )
 }
